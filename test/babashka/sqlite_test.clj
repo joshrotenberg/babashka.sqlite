@@ -107,15 +107,20 @@
 (deftest interrupt-test
   (sq/with-conn [db nil]
     (testing "interrupt! from another thread aborts a running query"
-      (let [fut (future
+      ;; sqlite3_interrupt is a no-op when no statement is running, so wait
+      ;; until the query calls started before interrupting
+      (let [started (promise)
+            _ (sq/create-function! db "started" 1 #(do (deliver started true) %))
+            fut (future
                   (try (sq/query db "with recursive c(x) as
-                                     (select 1 union all select x+1 from c limit 100000000)
+                                     (select started(1) union all select x+1 from c limit 100000000)
                                      select count(*) n from c")
                        :finished
-                       (catch Exception _ :interrupted)))]
-        (Thread/sleep 100)
+                       (catch clojure.lang.ExceptionInfo e (ex-data e))))]
+        (is (true? (deref started 10000 :timeout)))
         (sq/interrupt! db)
-        (is (= :interrupted (deref fut 10000 :timeout)))))))
+        (is (= {:code 9 :extended-code 9}
+               (select-keys (deref fut 10000 :timeout) [:code :extended-code])))))))
 
 (deftest open-v2-test
   (testing "read-only refuses writes but reads"
@@ -192,15 +197,6 @@
       (let [err (error-of #(sq/query db "select boom()"))]
         (is (= {:code 1 :extended-code 1} (codes err)))
         (is (re-find #"kapow" (:message err))))))
-  (testing "an interrupted query gives SQLITE_INTERRUPT"
-    (sq/with-conn [db nil]
-      (let [fut (future
-                  (error-of #(sq/query db "with recursive c(x) as
-                                           (select 1 union all select x+1 from c limit 100000000)
-                                           select count(*) n from c")))]
-        (Thread/sleep 100)
-        (sq/interrupt! db)
-        (is (= {:code 9 :extended-code 9} (codes (deref fut 10000 :timeout)))))))
   (testing "a refused registration reports its own code, not an earlier error"
     (sq/with-conn [db nil]
       ;; leaves "no such column" in the connection's error state
