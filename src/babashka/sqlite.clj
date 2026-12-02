@@ -2,7 +2,7 @@
   "Use SQLite from babashka through babashka.ffi. Pass SQL as a string or
   as a [sql & params] vector:
 
-      (require '[babashka.sqlite3 :as sq])
+      (require '[babashka.sqlite :as sq])
       (sq/query \"app.db\" [\"select * from users where name = ?\" \"rich\"])
 
   A string file path opens and closes a connection for each call. nil uses an
@@ -13,7 +13,8 @@
         (sq/query db \"select * from t\"))
 
   query and execute! run one statement. execute-batch! runs a script of
-  several.
+  several. prepare returns a statement to run many times with query and
+  execute!.
 
   query returns a vector of row maps with keyword column names. Result values
   use longs, doubles, strings, byte arrays, and nil for the corresponding
@@ -23,7 +24,12 @@
   registration, the ex-info thrown holds :code (the primary SQLite result
   code, such as 5 for SQLITE_BUSY), :extended-code (such as 2067 for
   SQLITE_CONSTRAINT_UNIQUE), and the context of the call (:sql, :param,
-  :path, or :function)."
+  :path, or :function). For execute-batch!, :sql is the whole script.
+
+  Errors that this library raises itself carry no codes: a value it cannot
+  bind ({:value v}), SQL with more than one statement or a NUL character,
+  empty SQL given to prepare ({:sql sql}), and a closed connection or
+  statement."
   (:require [babashka.ffi :as ffi :refer [defcfn]]))
 
 (ffi/load-library {:mac "libsqlite3.dylib"
@@ -41,6 +47,8 @@
 (defcfn ^:private c-exec "sqlite3_exec" [:pointer :string :pointer :pointer :pointer] :int)
 (defcfn ^:private c-complete "sqlite3_complete" [:string] :int)
 (defcfn ^:private c-finalize "sqlite3_finalize" [:pointer] :int)
+(defcfn ^:private c-reset "sqlite3_reset" [:pointer] :int)
+(defcfn ^:private c-clear-bindings "sqlite3_clear_bindings" [:pointer] :int)
 (defcfn ^:private c-step "sqlite3_step" [:pointer] :int)
 (defcfn ^:private c-changes "sqlite3_changes" [:pointer] :int)
 (defcfn ^:private c-last-insert-rowid "sqlite3_last_insert_rowid" [:pointer] :int64)
@@ -116,8 +124,8 @@
   Use the connection from one thread at a time. The connection has a five-second
   busy timeout. The :read-only option opens an existing database without write
   access. The :flags option sets raw SQLITE_OPEN_* flags instead. Returns a
-  connection for use with query, execute!, create-function!, create-aggregate!,
-  and close!."
+  connection for use with query, execute!, execute-batch!, prepare,
+  create-function!, create-aggregate!, interrupt!, and close!."
   ([path] (open path nil))
   ([path {:keys [read-only flags]}]
    @initialized
@@ -139,19 +147,67 @@
        ;; on whichever thread runs the statement, so it cannot be confined,
        ;; and a registration that fails closes its own arena instead of
        ;; leaving the stubs behind. close! closes whatever is left.
-       {:db db :arenas (atom [])}))))
+       ;; :statements holds the open statements from prepare, for close!.
+       ;; :state counts the runs in progress, and goes negative once the
+       ;; connection is closed, so close! can refuse while any run is in
+       ;; progress.
+       {:db db :arenas (atom []) :statements (atom #{})
+        :state (atom 0)}))))
+
+(declare finalize-statement!)
+
+(def ^:private closed-state
+  "Added to a connection's :state when it closes. Far below any run count,
+  so the state stays negative while runs that started too late back out."
+  (quot Long/MIN_VALUE 2))
+
+(defmacro ^:private in-run
+  "Evaluates body as one run on conn. close! refuses while any run is in
+  progress. Throws when conn is closed."
+  [conn & body]
+  `(let [state# (:state ~conn)]
+     (when (and state# (neg? (swap! state# inc)))
+       (swap! state# dec)
+       (throw (ex-info "sqlite3: connection is closed" {})))
+     (try ~@body
+          (finally (when state# (swap! state# dec))))))
 
 (defn close!
-  "Closes a connection from open and releases its registered functions.
-  Returns nil."
-  [{:keys [db arenas]}]
-  (c-close db)
-  (when arenas
-    ;; releases every callback that create-function! and create-aggregate!
-    ;; allocated
-    (doseq [a @arenas] (.close ^java.lang.AutoCloseable a))
-    (reset! arenas []))
-  nil)
+  "Closes a connection from open. Closes its open statements from prepare
+  first and releases its registered functions. Returns nil. Closing a
+  closed connection does nothing; any other call on it throws.
+
+  Throws, and leaves the connection open, while a query, statement or
+  batch on the connection is in progress: when a SQL function calls
+  close!, or another thread is using the connection. Throws with :code and
+  :extended-code when SQLite refuses to close the connection; statements
+  from prepare are closed by then."
+  [{:keys [db arenas statements state]}]
+  ;; one atomic step decides: closed already, busy, or ours to close.
+  ;; Nothing is finalized or released unless no run is in progress.
+  (let [claimed? (or (nil? state) (compare-and-set! state 0 closed-state))]
+    (cond
+      (and (not claimed?) (neg? @state)) nil
+      (not claimed?)
+      (throw (ex-info "sqlite3: cannot close a connection while a statement on it is running" {}))
+      :else
+      (do
+        (when statements
+          (doseq [st @statements] (finalize-statement! st))
+          (reset! statements #{}))
+        (let [rc (c-close db)]
+          (when-not (zero? rc)
+            ;; read the error while close! still owns the connection, then
+            ;; give it back; it stays open, so its callbacks must stay alive
+            (let [e (sqlite-error db rc {})]
+              (when state (swap! state - closed-state))
+              (throw e))))
+        (when arenas
+          ;; releases every callback that create-function! and
+          ;; create-aggregate! allocated
+          (doseq [a @arenas] (.close ^java.lang.AutoCloseable a))
+          (reset! arenas []))
+        nil))))
 
 (defmacro with-conn
   "Opens a database for the enclosed code. Closes the connection after the
@@ -285,34 +341,136 @@
                                            java.nio.charset.StandardCharsets/UTF_8))))
         (throw (more-than-one-statement sql))))))
 
+(defn- step-stmt
+  "Binds params to the prepared stmt and runs it. Returns the row maps when
+  collect-rows? is true, otherwise the execute! result. Column names are
+  read on every run: a schema change can change them, and sqlite prepares
+  the statement again inside sqlite3_step when that happens."
+  [db stmt sql params collect-rows?]
+  (bind-params! db stmt sql params)
+  (if collect-rows?
+    (let [cols (delay (mapv (fn [i] [(keyword (c-column-name stmt i)) i])
+                            (range (c-column-count stmt))))]
+      (loop [rows (transient [])]
+        (let [rc (c-step stmt)]
+          (cond
+            (= SQLITE-ROW rc)
+            (recur (conj! rows (into {} (map (fn [[k i]] [k (column-value stmt i)]))
+                                     @cols)))
+            (= SQLITE-DONE rc) (persistent! rows)
+            :else (throw (sqlite-error db rc {:sql sql}))))))
+    ;; step to the end: a write with RETURNING commits, and can fail to
+    ;; commit, only when the statement completes
+    (loop []
+      (let [rc (c-step stmt)]
+        (cond
+          (= SQLITE-ROW rc) (recur)
+          (= SQLITE-DONE rc) {:rows-changed (c-changes db)
+                              :last-insert-rowid (c-last-insert-rowid db)}
+          :else (throw (sqlite-error db rc {:sql sql})))))))
+
 (defn- run* [conn q collect-rows?]
-  (with-open [arena (ffi/confined-arena)]
-    (let [[sql & params] (if (string? q) [q] q)
-          db (:db conn)
-          pstmt (ffi/alloc arena :pointer)]
-      (try
-        (prepare! arena db sql pstmt)
-        (let [stmt (ffi/read pstmt :pointer)]
-          (bind-params! db stmt sql params)
-          (if collect-rows?
-            (let [cols (delay (mapv (fn [i] [(keyword (c-column-name stmt i)) i])
-                                    (range (c-column-count stmt))))]
-              (loop [rows (transient [])]
-                (let [rc (c-step stmt)]
-                  (cond
-                    (= SQLITE-ROW rc)
-                    (recur (conj! rows (into {} (map (fn [[k i]] [k (column-value stmt i)]))
-                                             @cols)))
-                    (= SQLITE-DONE rc) (persistent! rows)
-                    :else (throw (sqlite-error db rc {:sql sql}))))))
-            (let [rc (c-step stmt)]
-              (when-not (or (= SQLITE-DONE rc) (= SQLITE-ROW rc))
-                (throw (sqlite-error db rc {:sql sql})))
-              {:rows-changed (c-changes db)
-               :last-insert-rowid (c-last-insert-rowid db)})))
-        (finally
-          ;; finalizing a NULL statement (failed prepare) is a no-op
-          (c-finalize (ffi/read pstmt :pointer)))))))
+  (in-run conn
+            (with-open [arena (ffi/confined-arena)]
+              (let [[sql & params] (if (string? q) [q] q)
+                    db (:db conn)
+                    pstmt (ffi/alloc arena :pointer)]
+                (try
+                  (prepare! arena db sql pstmt)
+                  (step-stmt db (ffi/read pstmt :pointer) sql params collect-rows?)
+                  (finally
+                    ;; finalizing a NULL statement (failed prepare) is a no-op
+                    (c-finalize (ffi/read pstmt :pointer))))))))
+
+(defprotocol ^:private PreparedStatement
+  (-run [st params collect-rows?])
+  (-finalize! [st]))
+
+(defn- finalize-statement! [st] (-finalize! st))
+
+(defn- statement? [x]
+  (and (not (map? x)) (satisfies? PreparedStatement x)))
+
+(defn prepare
+  "Prepares sql once for many runs. Returns a statement to pass to query or
+  execute! in place of a connection, with a vector of parameter values in
+  place of the SQL:
+
+      (with-open [ins (prepare db \"insert into t values (?, ?)\")]
+        (doseq [[a b] rows]
+          (execute! ins [a b])))
+
+  conn is a connection from open. The SQL holds one statement, checked as
+  in query; empty or comment-only SQL throws. Every run starts with fresh bindings: a parameter that a run
+  does not bind is NULL. A run that throws, or is interrupted, leaves the
+  statement ready for the next run.
+
+  Close the statement with .close or with-open. Closing it again does
+  nothing, and running a closed statement throws. close! on the connection
+  closes its open statements. One thread at a time runs a statement; a
+  second thread waits. A SQL function cannot run or close the statement it
+  is called from."
+  [conn sql]
+  (when-not (map? conn)
+    (throw (ex-info "sqlite3: prepare needs a connection from open" {:sql sql})))
+  ;; one run from preparing to registering the handle, so close! cannot
+  ;; finalize the other statements in between and miss this one
+  (in-run conn
+  (let [db (:db conn)
+        stmt (with-open [arena (ffi/confined-arena)]
+               (let [pstmt (ffi/alloc arena :pointer)]
+                 (try
+                   (prepare! arena db sql pstmt)
+                   (ffi/read pstmt :pointer)
+                   (catch Throwable e
+                     ;; prepare! can throw after sqlite prepared the statement
+                     (c-finalize (ffi/read pstmt :pointer))
+                     (throw e)))))
+        ;; empty or comment-only SQL prepares to a NULL statement
+        _ (when (ffi/null? stmt)
+            (throw (ex-info "sqlite3: SQL holds no statement" {:sql sql})))
+        lock (Object.)
+        ;; nil once finalized
+        vstmt (volatile! stmt)
+        ;; true while a run is in progress. The lock is reentrant, so this
+        ;; is what stops a SQL function from re-entering its own statement.
+        running (volatile! false)
+        statements (:statements conn)
+        st (reify
+             PreparedStatement
+             (-run [_ params collect-rows?]
+               (in-run conn
+                         (locking lock
+                           (let [s @vstmt]
+                             (when-not s
+                               (throw (ex-info "sqlite3: statement is closed" {:sql sql})))
+                             (when @running
+                               (throw (ex-info "sqlite3: statement is already running" {:sql sql})))
+                             (vreset! running true)
+                             (try
+                               (step-stmt db s sql params collect-rows?)
+                               (finally
+                                 ;; after a completed run reset returns 0; after
+                                 ;; a failed one it repeats the error just thrown
+                                 (c-reset s)
+                                 (c-clear-bindings s)
+                                 (vreset! running false)))))))
+             (-finalize! [_]
+               (locking lock
+                 (when @running
+                   (throw (ex-info "sqlite3: cannot close a statement while it is running"
+                                   {:sql sql})))
+                 (when-let [s @vstmt]
+                   (vreset! vstmt nil)
+                   (c-finalize s))
+                 nil))
+             java.lang.AutoCloseable
+             (close [this]
+               (-finalize! this)
+               (when statements (swap! statements disj this))
+               nil))]
+    (when statements (swap! statements conj st))
+    st)))
 
 (def ^:private SQLITE-UTF8 1)
 (def ^:private SQLITE-DETERMINISTIC 0x800)
@@ -346,19 +504,26 @@
           (range argc))))
 
 (defn- register! [{:keys [db arenas] :as conn} arena name nargs deterministic xfunc xstep xfinal]
-  (let [rc (c-create-function db name nargs
-                              (cond-> SQLITE-UTF8 deterministic (bit-or SQLITE-DETERMINISTIC))
-                              ffi/null
-                              (or xfunc ffi/null)
-                              (or xstep ffi/null)
-                              (or xfinal ffi/null)
-                              ffi/null)]
-    (when-not (zero? rc)
-      ;; sqlite did not take the callbacks, so nothing can call them
+  (try
+    ;; one run through reading the error and keeping the arena, so close!
+    ;; cannot free the connection or drain the arenas in between
+    (in-run conn
+            (let [rc (c-create-function db name nargs
+                                        (cond-> SQLITE-UTF8 deterministic (bit-or SQLITE-DETERMINISTIC))
+                                        ffi/null
+                                        (or xfunc ffi/null)
+                                        (or xstep ffi/null)
+                                        (or xfinal ffi/null)
+                                        ffi/null)]
+              (when-not (zero? rc)
+                (throw (sqlite-error db rc {:function name})))
+              (swap! arenas conj arena)
+              conn))
+    (catch Throwable e
+      ;; a closed connection or a refused registration: sqlite did not take
+      ;; the callbacks, so nothing can call them
       (.close ^java.lang.AutoCloseable arena)
-      (throw (sqlite-error db rc {:function name})))
-    (swap! arenas conj arena)
-    conn))
+      (throw e))))
 
 (defn create-function!
   "Registers f on conn as a SQL function. SQL calls the function by name.
@@ -468,18 +633,37 @@
   SQL string or a vector. The vector starts with SQL. Each ? in SQL uses the
   next value in the vector. The SQL holds one statement: a second one
   throws. Use execute-batch! for a script. A file path or nil opens and closes a connection
-  for this call."
-  [db q]
-  (call-with-conn db (fn [db] (run* db q true))))
+  for this call.
+
+  db can also be a statement from prepare. q is then a vector of parameter
+  values, and can be left out when the statement has none."
+  ([st]
+   (when-not (statement? st)
+     (throw (ex-info "sqlite3: query without SQL needs a statement from prepare" {})))
+   (-run st nil true))
+  ([db q]
+   (if (statement? db)
+     (-run db q true)
+     (call-with-conn db (fn [db] (run* db q true))))))
 
 (defn execute!
-  "Runs a statement and returns {:rows-changed n :last-insert-rowid id}.
+  "Runs a statement to completion and returns
+  {:rows-changed n :last-insert-rowid id}. Rows the statement returns, as
+  with RETURNING, are discarded; use query to read them.
 
-  :rows-changed is the number of rows that the statement changed.
+  :rows-changed is the number of rows that the most recent INSERT, UPDATE
+  or DELETE on the connection changed; other statements leave it as it was.
   :last-insert-rowid is the row ID from the most recent insert on the
-  connection. db and q accept the same values as query."
-  [db q]
-  (call-with-conn db (fn [db] (run* db q false))))
+  connection. db and q accept the same values as query, including a
+  statement from prepare."
+  ([st]
+   (when-not (statement? st)
+     (throw (ex-info "sqlite3: execute! without SQL needs a statement from prepare" {})))
+   (-run st nil false))
+  ([db q]
+   (if (statement? db)
+     (-run db q false)
+     (call-with-conn db (fn [db] (run* db q false))))))
 
 (defn execute-batch!
   "Runs every statement in sql, in order, and returns nil. Use it for a
@@ -487,20 +671,23 @@
 
   sql is a string and takes no parameters. Rows that statements return are
   discarded. Execution stops at the first statement that fails, and the
-  exception carries the same data as execute!. execute-batch! does not undo
+  exception carries :code, :extended-code, and :sql, which holds the whole
+  script. execute-batch! does not undo
   the statements before it: in autocommit mode each one is already
   committed, and inside a transaction they follow that transaction, so a
   rollback, including one from an ON CONFLICT ROLLBACK clause, undoes them.
-  SQL with a NUL character throws before anything runs. db accepts the
-  same values as query."
+  SQL with a NUL character throws before anything runs. db is a connection
+  from open, a database file path, or nil."
   [db sql]
   (check-nul! sql)
   (call-with-conn db
-                  (fn [{:keys [db]}]
-                    (let [rc (c-exec db sql ffi/null ffi/null ffi/null)]
-                      (when-not (zero? rc)
-                        (throw (sqlite-error db rc {:sql sql})))
-                      nil))))
+                  (fn [conn]
+                    (in-run conn
+                              (let [db (:db conn)
+                                    rc (c-exec db sql ffi/null ffi/null ffi/null)]
+                                (when-not (zero? rc)
+                                  (throw (sqlite-error db rc {:sql sql})))
+                                nil)))))
 
 (defmacro with-transaction
   "Evaluates body in an immediate transaction on db. Commits when body returns
@@ -521,9 +708,11 @@
 
 (defcfn interrupt!
   "Interrupts the running query on db. Call this function from another thread.
-  The interrupted query throws an exception. Returns nil."
+  The interrupted query throws an exception. Returns nil. Throws when db is
+  closed."
   "sqlite3_interrupt" [:pointer] :void
   interrupt-native
-  [{:keys [db]}]
-  (interrupt-native db)
+  [{:keys [db] :as conn}]
+  ;; counted as a run, so close! cannot free the handle during the call
+  (in-run conn (interrupt-native db))
   nil)

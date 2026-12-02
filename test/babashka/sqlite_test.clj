@@ -1,5 +1,6 @@
 (ns babashka.sqlite-test
-  (:require [babashka.sqlite :as sq]
+  (:require [babashka.ffi :as ffi]
+            [babashka.sqlite :as sq]
             [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]))
 
@@ -264,6 +265,9 @@
       ;; five 3-byte characters add 10 bytes; the tail " select 2" is 9 characters
       (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select '✓✓✓✓✓' s; select 2"))))))
       (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select '✓✓✓✓✓' s;select 2")))))))
+    (testing "a trailing comment after multibyte text reaches the byte-offset tail check"
+      ;; '✓✓' adds 4 bytes; a character count would cut " /*x*/" to " /"
+      (is (= [{:s "✓✓"}] (sq/query db "select '✓✓' s; /*x*/"))))
     (testing "whitespace, comments and semicolons after the last statement are allowed"
       (doseq [sql ["select 1 one; " "select 1 one;\n" "select 1 one; -- done\n"
                    "select 1 one /* done */" "select 1 one;;" "select 1 one; /* unterminated"
@@ -332,3 +336,231 @@
       (let [path (tmp-db-path "batch")]
         (sq/execute-batch! path "create table k (v integer); insert into k values (7)")
         (is (= [{:v 7}] (sq/query path "select v from k")))))))
+
+(defn- close-stmt [st] (.close ^java.lang.AutoCloseable st))
+
+(deftest prepare-test
+  (sq/with-conn [db nil]
+    (sq/execute! db "create table t (id integer primary key, s text unique)")
+    (testing "execute! runs a prepared insert many times with new parameters"
+      (with-open [ins (sq/prepare db "insert into t (id, s) values (?, ?)")]
+        (is (= {:rows-changed 1 :last-insert-rowid 1} (sq/execute! ins [1 "a"])))
+        (is (= {:rows-changed 1 :last-insert-rowid 2} (sq/execute! ins [2 "b"])))
+        (dotimes [i 50] (sq/execute! ins [(+ 10 i) (str "x" i)])))
+      (is (= [{:n 52}] (sq/query db "select count(*) n from t"))))
+    (testing "query runs a prepared select, with and without parameters"
+      (with-open [one (sq/prepare db "select s from t where id = ?")
+                  all (sq/prepare db "select count(*) n from t")]
+        (is (= [{:s "a"}] (sq/query one [1])))
+        (is (= [{:s "b"}] (sq/query one [2])))
+        (is (= [] (sq/query one [999])))
+        (is (= [{:n 52}] (sq/query all)))
+        (is (= [{:n 52}] (sq/query all [])))
+        (is (map? (sq/execute! all)))))
+    (testing "bindings do not carry over: a parameter left unbound is NULL"
+      (with-open [st (sq/prepare db "select ?1 a, ?2 b")]
+        (is (= [{:a 1 :b 2}] (sq/query st [1 2])))
+        (is (= [{:a 3 :b nil}] (sq/query st [3])))))
+    (testing "a failed step leaves the statement usable"
+      (with-open [ins (sq/prepare db "insert into t (id, s) values (?, ?)")]
+        (let [err (error-of #(sq/execute! ins [100 "a"]))]
+          (is (= {:code 19 :extended-code 2067} (codes err)))
+          (is (= "insert into t (id, s) values (?, ?)" (:sql err))))
+        (is (= 1 (:rows-changed (sq/execute! ins [101 "fresh"]))))))
+    (testing "a failed bind leaves the statement usable"
+      (with-open [st (sq/prepare db "select ? v")]
+        (let [err (error-of #(sq/query st [1 2]))]
+          (is (= {:code 25 :extended-code 25} (codes err)))
+          (is (= "select ? v" (:sql err))))
+        ;; the failed run bound 1 to the first slot before the second failed
+        (is (= [{:v nil}] (sq/query st)))
+        (is (= [{:v 7}] (sq/query st [7])))
+        (is (re-find #"cannot bind" (str (:message (error-of #(sq/query st [(Object.)]))))))
+        (is (= [{:v 8}] (sq/query st [8])))))
+    (testing "a failed step clears the bindings too"
+      (sq/create-function! db "fail_on_one" 1 #(if (= 1 %) (throw (ex-info "one" {})) %))
+      (with-open [st (sq/prepare db "select fail_on_one(?) v")]
+        (is (re-find #"one" (str (:message (error-of #(sq/query st [1]))))))
+        (is (= [{:v nil}] (sq/query st)))))
+    (testing "column names follow a schema change"
+      (sq/execute! db "create table w (a integer)")
+      (sq/execute! db "insert into w values (1)")
+      (with-open [st (sq/prepare db "select * from w")]
+        (is (= [{:a 1}] (sq/query st)))
+        (sq/execute! db "alter table w add column b integer")
+        (is (= [{:a 1 :b nil}] (sq/query st)))))
+    (testing "a closed statement throws, and closing twice does nothing"
+      (let [st (sq/prepare db "select 1 one")]
+        (is (= [{:one 1}] (sq/query st)))
+        (close-stmt st)
+        (close-stmt st)
+        (is (re-find #"closed" (str (:message (error-of #(sq/query st))))))
+        (is (re-find #"closed" (str (:message (error-of #(sq/execute! st []))))))))
+    (testing "prepare checks its SQL like query does"
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/prepare db "select 1; select 2"))))))
+      (is (re-find #"NUL" (str (:message (error-of #(sq/prepare db "select 1\u0000"))))))
+      (is (= {:code 1 :extended-code 1} (codes (error-of #(sq/prepare db "select nope from nothing")))))
+      (is (re-find #"no statement" (str (:message (error-of #(sq/prepare db ""))))))
+      (is (re-find #"no statement" (str (:message (error-of #(sq/prepare db "  -- nothing\n")))))))
+    (testing "prepare needs a connection from open"
+      (is (re-find #"connection" (str (:message (error-of #(sq/prepare nil "select 1"))))))
+      (is (re-find #"connection" (str (:message (error-of #(sq/prepare (tmp-db-path "prepare") "select 1")))))))
+    (testing "query without SQL needs a statement"
+      (is (re-find #"statement" (str (:message (error-of #(sq/query db))))))))
+  (testing "the same name works inside with-transaction"
+    (sq/with-conn [db nil]
+      (sq/execute! db "create table k (v integer)")
+      (with-open [ins (sq/prepare db "insert into k values (?)")]
+        (sq/with-transaction db (dotimes [i 100] (sq/execute! ins [i]))))
+      (is (= [{:n 100}] (sq/query db "select count(*) n from k"))))))
+
+(deftest prepare-interrupt-test
+  (sq/with-conn [db nil]
+    (let [started (promise)
+          _ (sq/create-function! db "started" 1 #(do (deliver started true) %))
+          st (sq/prepare db "with recursive c(x) as
+                             (select started(1) union all select x+1 from c
+                              limit coalesce(?, 3))
+                             select count(*) n from c")
+          fut (future
+                (try (sq/query st [100000000]) :finished
+                     (catch clojure.lang.ExceptionInfo e (ex-data e))))]
+      (try
+        (testing "interrupt! aborts a running prepared statement"
+          (when (is (true? (deref started 10000 :timeout)))
+            (sq/interrupt! db)
+            (is (= {:code 9 :extended-code 9}
+                   (select-keys (deref fut 10000 :timeout) [:code :extended-code])))))
+        (finally @fut))
+      (testing "the interrupted statement runs again, with its bindings cleared"
+        ;; left bound, the limit would still be 100000000
+        (is (= [{:n 3}] (sq/query st))))
+      (close-stmt st))))
+
+(deftest prepare-threads-test
+  (sq/with-conn [db nil]
+    (testing "two threads share one statement; every result matches its parameters"
+      (with-open [st (sq/prepare db "select ? a, ? b")]
+        (let [run (fn [k] (future (every? (fn [i] (= [{:a k :b i}] (sq/query st [k i])))
+                                          (range 2000))))
+              a (run 1)
+              b (run 2)]
+          (is (true? (deref a 60000 :timeout)))
+          (is (true? (deref b 60000 :timeout))))))))
+
+(deftest prepare-reentry-test
+  (sq/with-conn [db nil]
+    (let [mode (atom nil)
+          self (atom nil)
+          _ (sq/create-function! db "reenter" 1
+                                 (fn [x]
+                                   (case @mode
+                                     :query (sq/query @self [x])
+                                     :close (close-stmt @self)
+                                     nil)
+                                   x))
+          st (sq/prepare db "select reenter(?) v")]
+      (reset! self st)
+      (testing "a SQL function cannot run the statement it runs inside"
+        (reset! mode :query)
+        (is (re-find #"running" (str (:message (error-of #(sq/query st [1]))))))
+        (reset! mode nil)
+        (is (= [{:v 2}] (sq/query st [2]))))
+      (testing "a SQL function cannot close the statement it runs inside"
+        (reset! mode :close)
+        (is (re-find #"running" (str (:message (error-of #(sq/query st [3]))))))
+        (reset! mode nil)
+        (is (= [{:v 4}] (sq/query st [4]))))
+      (close-stmt st))))
+
+(deftest close-test
+  (testing "close! finalizes the connection's open statements"
+    (let [db (sq/open nil)
+          a (sq/prepare db "select 1 one")
+          b (sq/prepare db "select 2 two")]
+      (is (= [{:one 1}] (sq/query a)))
+      (is (nil? (sq/close! db)))
+      (is (re-find #"closed" (str (:message (error-of #(sq/query a))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/query b))))))
+      (close-stmt a)))
+  (testing "a statement closed before close! is not finalized again"
+    (let [db (sq/open nil)
+          a (sq/prepare db "select 1 one")]
+      (close-stmt a)
+      (is (nil? (sq/close! db)))))
+  (testing "close! inside a SQL function throws, and the connection stays usable"
+    ;; before, close! returned normally here and the next call crashed the process
+    (let [db (sq/open nil)]
+      (try
+        (sq/create-function! db "closeit" 1 (fn [x] (sq/close! db) x))
+        (sq/create-function! db "plus1" 1 inc)
+        (is (re-find #"running" (str (:message (error-of #(sq/query db "select closeit(1) v"))))))
+        (is (= [{:v 2}] (sq/query db "select plus1(1) v")))
+        (finally (sq/close! db))))))
+
+(deftest commit-failure-test
+  ;; rollback-journal mode: a reader's SHARED lock blocks the writer's commit
+  (let [path (tmp-db-path "commit")
+        _ (sq/execute! path "create table t (i integer)")
+        a (sq/open path)
+        b (sq/open path)]
+    (try
+      (testing "execute! with RETURNING counts its row when it completes"
+        (is (= 1 (:rows-changed (sq/execute! a "insert into t values (0) returning i")))))
+      (sq/execute! a "pragma busy_timeout = 50")
+      (sq/execute! b "begin")
+      (sq/query b "select count(*) n from t")
+      (testing "a write that cannot commit throws instead of reporting success"
+        (is (= 5 (:code (error-of #(sq/execute! a "insert into t values (1) returning i")))))
+        (with-open [st (sq/prepare a "insert into t values (?) returning i")]
+          (is (= 5 (:code (error-of #(sq/execute! st [2])))))
+          (sq/execute! b "commit")
+          (testing "and the statement runs again once the lock is gone"
+            (is (= 1 (:rows-changed (sq/execute! st [3])))))))
+      (is (= [{:i 0} {:i 3}] (sq/query a "select i from t order by i")))
+      (finally (sq/close! a) (sq/close! b)))))
+
+(ffi/defcfn ^:private raw-prepare "sqlite3_prepare_v2" [:pointer :string :int :pointer :pointer] :int)
+(ffi/defcfn ^:private raw-finalize "sqlite3_finalize" [:pointer] :int)
+
+(deftest close-guard-test
+  (testing "close! refuses while another thread runs a query, and leaves everything usable"
+    (let [db (sq/open nil)
+          entered (promise)
+          release (promise)]
+      (sq/create-function! db "hold" 1 (fn [x] (deliver entered true) (deref release 3000 :timeout) x))
+      (let [sibling (sq/prepare db "select 2 two")
+            fut (future (sq/query db "select hold(1) v"))]
+        (try
+          (when (is (true? (deref entered 10000 :timeout)))
+            (let [t0 (System/nanoTime)
+                  err (error-of #(sq/close! db))]
+              (is (re-find #"running" (str (:message err))))
+              ;; refused at once, not after the hold times out
+              (is (< (/ (- (System/nanoTime) t0) 1e6) 1000))))
+          (finally (deliver release true)))
+        (is (= [{:v 1}] (deref fut 10000 :timeout)))
+        (is (= [{:two 2}] (sq/query sibling)))
+        (is (nil? (sq/close! db))))))
+  (testing "close! twice does nothing; a closed connection throws"
+    (let [db (sq/open nil)]
+      (is (nil? (sq/close! db)))
+      (is (nil? (sq/close! db)))
+      (is (re-find #"closed" (str (:message (error-of #(sq/query db "select 1"))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/prepare db "select 1"))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/execute-batch! db "select 1"))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/create-function! db "f" 1 inc))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/create-aggregate! db "agg" 1 {:init 0 :step + :finish identity}))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/interrupt! db))))))))
+  (testing "a failed sqlite3_close throws with its code and keeps the functions alive"
+    (let [db (sq/open nil)]
+      (sq/create-function! db "plus1" 1 inc)
+      (with-open [arena (ffi/confined-arena)]
+        ;; a statement this library does not know about keeps sqlite3_close busy
+        (let [pstmt (ffi/alloc arena :pointer)
+              _ (is (zero? (raw-prepare (:db db) "select 1" -1 pstmt ffi/null)))
+              raw (ffi/read pstmt :pointer)]
+          (is (= {:code 5 :extended-code 5} (codes (error-of #(sq/close! db)))))
+          (is (= [{:v 2}] (sq/query db "select plus1(1) v")))
+          (raw-finalize raw)))
+      (is (nil? (sq/close! db))))))
