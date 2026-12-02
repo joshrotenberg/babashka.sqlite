@@ -136,8 +136,10 @@
           (finally (sq/close! db)))))))
 
 (defn- tmp-db-path [label]
-  (str (System/getProperty "java.io.tmpdir")
-       "/babashka-sqlite-" label "-" (System/nanoTime) ".db"))
+  (let [path (str (System/getProperty "java.io.tmpdir")
+                  "/babashka-sqlite-" label "-" (System/nanoTime) ".db")]
+    (.deleteOnExit (java.io.File. path))
+    path))
 
 (defn- error-of
   "Calls f and returns the ex-data and message of the ex-info it throws, or

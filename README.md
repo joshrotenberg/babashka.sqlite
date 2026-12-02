@@ -178,7 +178,8 @@ separate state for each group.
 
 ## Errors
 
-A failed SQLite call throws an `ex-info`. Its message starts with
+When SQLite rejects an open, a statement, a parameter binding, or a function
+registration, the library throws an `ex-info`. Its message starts with
 `sqlite3:` and contains the SQLite error message. Its `ex-data` contains the
 SQLite [result codes](https://sqlite.org/rescode.html) and the context of the
 call:
@@ -192,14 +193,20 @@ call:
   `:path` the database that failed to open, and `:function` the function
   that failed to register.
 
+Match `:extended-code` to tell constraint failures apart. `:code` `19`
+covers every constraint, including `NOT NULL`, `CHECK`, and foreign keys.
+
 ```clojure
+(sq/execute! db "create table accounts (email text unique)")
+
 (try
-  (sq/execute! db "insert into users values ('rich', 17)")
+  (sq/execute! db ["insert into accounts values (?)" "rich@example.com"])
   (catch clojure.lang.ExceptionInfo e
-    (case (:code (ex-data e))
-      19 :duplicate
-      5 :busy
-      (throw e))))
+    (let [{:keys [code extended-code]} (ex-data e)]
+      (cond
+        (= 2067 extended-code) :duplicate ; SQLITE_CONSTRAINT_UNIQUE
+        (= 5 code) :busy                  ; SQLITE_BUSY
+        :else (throw e)))))
 ```
 
 ## Interrupting a query

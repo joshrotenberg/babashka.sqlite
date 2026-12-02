@@ -16,10 +16,11 @@
   use longs, doubles, strings, byte arrays, and nil for the corresponding
   SQLite storage classes.
 
-  A failed SQLite call throws an ex-info whose data holds :code (the primary
-  SQLite result code, such as 5 for SQLITE_BUSY), :extended-code (such as
-  2067 for SQLITE_CONSTRAINT_UNIQUE), and the context of the call (:sql,
-  :param, :path, or :function)."
+  When SQLite rejects an open, a statement, a parameter binding, or a function
+  registration, the ex-info thrown holds :code (the primary SQLite result
+  code, such as 5 for SQLITE_BUSY), :extended-code (such as 2067 for
+  SQLITE_CONSTRAINT_UNIQUE), and the context of the call (:sql, :param,
+  :path, or :function)."
   (:require [babashka.ffi :as ffi :refer [defcfn]]))
 
 (ffi/load-library {:mac "libsqlite3.dylib"
