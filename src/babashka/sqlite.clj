@@ -37,12 +37,12 @@
 (defcfn ^:private c-column-type "sqlite3_column_type" [:pointer :int] :int)
 (defcfn ^:private c-column-int64 "sqlite3_column_int64" [:pointer :int] :int64)
 (defcfn ^:private c-column-double "sqlite3_column_double" [:pointer :int] :double)
-(defcfn ^:private c-column-text "sqlite3_column_text" [:pointer :int] :string)
+(defcfn ^:private c-column-text "sqlite3_column_text" [:pointer :int] :pointer)
 (defcfn ^:private c-column-blob "sqlite3_column_blob" [:pointer :int] :pointer)
 (defcfn ^:private c-column-bytes "sqlite3_column_bytes" [:pointer :int] :int)
 (defcfn ^:private c-bind-int64 "sqlite3_bind_int64" [:pointer :int :int64] :int)
 (defcfn ^:private c-bind-double "sqlite3_bind_double" [:pointer :int :double] :int)
-(defcfn ^:private c-bind-text "sqlite3_bind_text" [:pointer :int :string :int :pointer] :int)
+(defcfn ^:private c-bind-text "sqlite3_bind_text" [:pointer :int :pointer :int :pointer] :int)
 (defcfn ^:private c-bind-blob "sqlite3_bind_blob" [:pointer :int :pointer :int :pointer] :int)
 (defcfn ^:private c-bind-null "sqlite3_bind_null" [:pointer :int] :int)
 (defcfn ^:private c-open-v2 "sqlite3_open_v2" [:string :pointer :int :pointer] :int)
@@ -51,12 +51,12 @@
 (defcfn ^:private c-value-type "sqlite3_value_type" [:pointer] :int)
 (defcfn ^:private c-value-int64 "sqlite3_value_int64" [:pointer] :int64)
 (defcfn ^:private c-value-double "sqlite3_value_double" [:pointer] :double)
-(defcfn ^:private c-value-text "sqlite3_value_text" [:pointer] :string)
+(defcfn ^:private c-value-text "sqlite3_value_text" [:pointer] :pointer)
 (defcfn ^:private c-value-blob "sqlite3_value_blob" [:pointer] :pointer)
 (defcfn ^:private c-value-bytes "sqlite3_value_bytes" [:pointer] :int)
 (defcfn ^:private c-result-int64 "sqlite3_result_int64" [:pointer :int64] :void)
 (defcfn ^:private c-result-double "sqlite3_result_double" [:pointer :double] :void)
-(defcfn ^:private c-result-text "sqlite3_result_text" [:pointer :string :int :pointer] :void)
+(defcfn ^:private c-result-text "sqlite3_result_text" [:pointer :pointer :int :pointer] :void)
 (defcfn ^:private c-result-blob "sqlite3_result_blob" [:pointer :pointer :int :pointer] :void)
 (defcfn ^:private c-result-null "sqlite3_result_null" [:pointer] :void)
 (defcfn ^:private c-result-error "sqlite3_result_error" [:pointer :string :int] :void)
@@ -143,16 +143,40 @@
     (ffi/read-array (ffi/reinterpret p n) :byte n)
     (byte-array 0)))
 
-;; sqlite types values per cell, not per column
+;; Text crosses the boundary as UTF-8 bytes with an explicit length, never as
+;; a NUL-terminated C string, so text with NUL characters survives.
+
+(defn- utf8-bytes ^bytes [^String s]
+  (.getBytes s java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- utf8-text [n p]
+  (String. (blob-bytes n p) java.nio.charset.StandardCharsets/UTF_8))
+
+(defn- write-bytes
+  "Copies b into arena memory and returns the pointer. The allocation is at
+  least one byte: sqlite reads a NULL text or blob pointer as SQL NULL, even
+  for zero bytes."
+  [arena ^bytes b]
+  (let [p (ffi/alloc arena (max (alength b) 1))]
+    (ffi/write-array p :byte b)
+    p))
+
+;; sqlite types values per cell, not per column. The pointer comes before
+;; the byte count: sqlite documents that order, since getting the pointer
+;; can convert the value and change its size.
 (defn- column-value [stmt i]
   (case (c-column-type stmt i)
     1 (c-column-int64 stmt i)
     2 (c-column-double stmt i)
-    3 (c-column-text stmt i)
-    4 (blob-bytes (c-column-bytes stmt i) (c-column-blob stmt i))
+    3 (let [p (c-column-text stmt i)] (utf8-text (c-column-bytes stmt i) p))
+    4 (let [p (c-column-blob stmt i)] (blob-bytes (c-column-bytes stmt i) p))
     5 nil))
 
-(defn- bind-params! [db stmt sql params]
+(defn- bind-params!
+  "Binds params to stmt. Each text or blob value is copied into an arena
+  that lives only for its bind call: SQLITE_TRANSIENT makes sqlite take its
+  own copy before the call returns."
+  [db stmt sql params]
   (doseq [[i v] (map-indexed vector params)]
     (let [i (inc i)
           rc (cond
@@ -160,14 +184,11 @@
                (boolean? v) (c-bind-int64 stmt i (if v 1 0))
                (integer? v) (c-bind-int64 stmt i v)
                (float? v) (c-bind-double stmt i v)
-               ;; nbytes -1: read the UTF-8 C string up to its NUL. Text
-               ;; with embedded NUL characters is not supported.
-               (string? v) (c-bind-text stmt i v -1 sqlite-transient)
+               (string? v) (with-open [arena (ffi/confined-arena)]
+                             (let [b (utf8-bytes v)]
+                               (c-bind-text stmt i (write-bytes arena b) (alength b) sqlite-transient)))
                (bytes? v) (with-open [arena (ffi/confined-arena)]
-                            (let [n (alength ^bytes v)
-                                  p (ffi/alloc arena (max n 1))]
-                              (ffi/write-array p :byte v)
-                              (c-bind-blob stmt i p n sqlite-transient)))
+                            (c-bind-blob stmt i (write-bytes arena v) (alength ^bytes v) sqlite-transient))
                :else (throw (ex-info (str "sqlite3: cannot bind " (type v))
                                      {:value v})))]
       (when-not (zero? rc)
@@ -213,8 +234,8 @@
   (case (c-value-type pv)
     1 (c-value-int64 pv)
     2 (c-value-double pv)
-    3 (c-value-text pv)
-    4 (blob-bytes (c-value-bytes pv) (c-value-blob pv))
+    3 (let [p (c-value-text pv)] (utf8-text (c-value-bytes pv) p))
+    4 (let [p (c-value-blob pv)] (blob-bytes (c-value-bytes pv) p))
     5 nil))
 
 (defn- set-result! [ctx v]
@@ -223,12 +244,11 @@
     (boolean? v) (c-result-int64 ctx (if v 1 0))
     (integer? v) (c-result-int64 ctx v)
     (float? v) (c-result-double ctx v)
-    (string? v) (c-result-text ctx v -1 sqlite-transient)
+    (string? v) (with-open [arena (ffi/confined-arena)]
+                  (let [b (utf8-bytes v)]
+                    (c-result-text ctx (write-bytes arena b) (alength b) sqlite-transient)))
     (bytes? v) (with-open [arena (ffi/confined-arena)]
-                 (let [n (alength ^bytes v)
-                       p (ffi/alloc arena (max n 1))]
-                   (ffi/write-array p :byte v)
-                   (c-result-blob ctx p n sqlite-transient)))
+                 (c-result-blob ctx (write-bytes arena v) (alength ^bytes v) sqlite-transient))
     :else (c-result-error ctx (str "cannot return " (type v) " from a function") -1)))
 
 (defn- decode-args [argc argv]
