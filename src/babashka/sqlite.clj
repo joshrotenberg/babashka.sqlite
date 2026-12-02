@@ -14,7 +14,13 @@
 
   query returns a vector of row maps with keyword column names. Result values
   use longs, doubles, strings, byte arrays, and nil for the corresponding
-  SQLite storage classes."
+  SQLite storage classes.
+
+  When SQLite rejects an open, a statement, a parameter binding, or a function
+  registration, the ex-info thrown holds :code (the primary SQLite result
+  code, such as 5 for SQLITE_BUSY), :extended-code (such as 2067 for
+  SQLITE_CONSTRAINT_UNIQUE), and the context of the call (:sql, :param,
+  :path, or :function)."
   (:require [babashka.ffi :as ffi :refer [defcfn]]))
 
 (ffi/load-library {:mac "libsqlite3.dylib"
@@ -25,6 +31,8 @@
 (defcfn ^:private c-initialize "sqlite3_initialize" [] :int)
 (defcfn ^:private c-close "sqlite3_close" [:pointer] :int)
 (defcfn ^:private c-errmsg "sqlite3_errmsg" [:pointer] :string)
+(defcfn ^:private c-extended-errcode "sqlite3_extended_errcode" [:pointer] :int)
+(defcfn ^:private c-errstr "sqlite3_errstr" [:int] :string)
 (defcfn ^:private c-busy-timeout "sqlite3_busy_timeout" [:pointer :int] :int)
 (defcfn ^:private c-prepare "sqlite3_prepare_v2" [:pointer :string :int :pointer :pointer] :int)
 (defcfn ^:private c-finalize "sqlite3_finalize" [:pointer] :int)
@@ -75,6 +83,23 @@
 ;; Windows dlls) crash in sqlite3_open unless the library is initialized
 (defonce ^:private initialized (delay (c-initialize)))
 
+(defn- sqlite-error
+  "Builds the ex-info for a SQLite call on db that returned rc. data is the
+  caller's context. Adds :code (the primary result code) and :extended-code.
+
+  The connection's message and extended code describe the most recent failed
+  call, which is usually this one. Some calls, such as
+  sqlite3_create_function_v2 with bad arguments, fail without recording an
+  error, so the connection still holds an older one. When its primary code
+  does not match rc, the message and code come from rc instead."
+  [db rc data]
+  (let [ext (c-extended-errcode db)
+        [msg ext] (if (= (bit-and ext 0xff) (bit-and rc 0xff))
+                    [(c-errmsg db) ext]
+                    [(c-errstr rc) rc])]
+    (ex-info (str "sqlite3: " msg)
+             (assoc data :code (bit-and ext 0xff) :extended-code ext))))
+
 (def ^:private SQLITE-OPEN-READONLY 0x1)
 (def ^:private SQLITE-OPEN-READWRITE 0x2)
 (def ^:private SQLITE-OPEN-CREATE 0x4)
@@ -100,9 +125,10 @@
            rc (c-open-v2 (or path ":memory:") pdb flags ffi/null)
            db (ffi/read pdb :pointer)]
        (when-not (zero? rc)
-         (let [msg (c-errmsg db)]
+         ;; read the error before close releases the handle
+         (let [e (sqlite-error db rc {:path path})]
            (c-close db)
-           (throw (ex-info (str "sqlite3: " msg) {:path path}))))
+           (throw e)))
        (c-busy-timeout db 5000)
        ;; one shared arena per registered function: sqlite calls a callback
        ;; on whichever thread runs the statement, so it cannot be confined,
@@ -171,7 +197,7 @@
                :else (throw (ex-info (str "sqlite3: cannot bind " (type v))
                                      {:value v})))]
       (when-not (zero? rc)
-        (throw (ex-info (str "sqlite3: " (c-errmsg db)) {:sql sql :param v}))))))
+        (throw (sqlite-error db rc {:sql sql :param v}))))))
 
 (def ^:private SQLITE-ROW 100)
 (def ^:private SQLITE-DONE 101)
@@ -182,8 +208,9 @@
           db (:db conn)
           pstmt (ffi/alloc arena :pointer)]
       (try
-        (when-not (zero? (c-prepare db sql -1 pstmt ffi/null))
-          (throw (ex-info (str "sqlite3: " (c-errmsg db)) {:sql sql})))
+        (let [rc (c-prepare db sql -1 pstmt ffi/null)]
+          (when-not (zero? rc)
+            (throw (sqlite-error db rc {:sql sql}))))
         (let [stmt (ffi/read pstmt :pointer)]
           (bind-params! db stmt sql params)
           (if collect-rows?
@@ -196,10 +223,10 @@
                     (recur (conj! rows (into {} (map (fn [[k i]] [k (column-value stmt i)]))
                                              @cols)))
                     (= SQLITE-DONE rc) (persistent! rows)
-                    :else (throw (ex-info (str "sqlite3: " (c-errmsg db)) {:sql sql}))))))
+                    :else (throw (sqlite-error db rc {:sql sql}))))))
             (let [rc (c-step stmt)]
               (when-not (or (= SQLITE-DONE rc) (= SQLITE-ROW rc))
-                (throw (ex-info (str "sqlite3: " (c-errmsg db)) {:sql sql})))
+                (throw (sqlite-error db rc {:sql sql})))
               {:rows-changed (c-changes db)
                :last-insert-rowid (c-last-insert-rowid db)})))
         (finally
@@ -248,7 +275,7 @@
     (when-not (zero? rc)
       ;; sqlite did not take the callbacks, so nothing can call them
       (.close ^java.lang.AutoCloseable arena)
-      (throw (ex-info (str "sqlite3: " (c-errmsg db)) {:function name})))
+      (throw (sqlite-error db rc {:function name})))
     (swap! arenas conj arena)
     conn))
 

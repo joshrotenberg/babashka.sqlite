@@ -176,10 +176,44 @@ result for the same arguments.
 For zero rows, `:finish` receives the `:init` value. The aggregate keeps
 separate state for each group.
 
+## Errors
+
+When SQLite rejects an open, a statement, a parameter binding, or a function
+registration, the library throws an `ex-info`. Its message starts with
+`sqlite3:` and contains the SQLite error message. Its `ex-data` contains the
+SQLite [result codes](https://sqlite.org/rescode.html) and the context of the
+call:
+
+- `:code` is the primary result code, for example `5` (`SQLITE_BUSY`) or
+  `19` (`SQLITE_CONSTRAINT`).
+- `:extended-code` is the extended result code, for example `2067`
+  (`SQLITE_CONSTRAINT_UNIQUE`). It equals `:code` when SQLite reports no
+  extended code.
+- `:sql` is the statement, `:param` the parameter that failed to bind,
+  `:path` the database that failed to open, and `:function` the function
+  that failed to register.
+
+Match `:extended-code` to tell constraint failures apart. `:code` `19`
+covers every constraint, including `NOT NULL`, `CHECK`, and foreign keys.
+
+```clojure
+(sq/execute! db "create table accounts (email text unique)")
+(sq/execute! db ["insert into accounts values (?)" "rich@example.com"])
+
+(try
+  (sq/execute! db ["insert into accounts values (?)" "rich@example.com"])
+  (catch clojure.lang.ExceptionInfo e
+    (let [{:keys [code extended-code]} (ex-data e)]
+      (cond
+        (= 2067 extended-code) :duplicate ; SQLITE_CONSTRAINT_UNIQUE
+        (= 5 code) :busy                  ; SQLITE_BUSY
+        :else (throw e)))))
+```
+
 ## Interrupting a query
 
 Call `(sq/interrupt! db)` from another thread to interrupt a query. The
-interrupted query throws an exception.
+interrupted query throws an exception with `:code` `9` (`SQLITE_INTERRUPT`).
 
 ## FAQ
 
