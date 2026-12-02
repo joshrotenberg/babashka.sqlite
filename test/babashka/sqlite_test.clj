@@ -246,3 +246,21 @@
         (is (= 1 (count @(:arenas db))))
         (is (= [{:v 2}] (sq/query db "select ok(1) v")))))
     (println "failed registration skipped: this sqlite refused none of the probes")))
+
+(deftest multi-statement-test
+  (sq/with-conn [db nil]
+    (testing "execute! with two statements throws and runs neither"
+      (let [err (error-of #(sq/execute! db "create table a (i integer); create table b (i integer)"))]
+        (is (re-find #"execute-batch!" (str (:message err))))
+        (is (= "create table a (i integer); create table b (i integer)" (:sql err))))
+      (is (= [] (sq/query db "select name from sqlite_master"))))
+    (testing "query with two statements throws, with or without parameters"
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select 1 x; select 2 y"))))))
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db ["select ? x; select 2 y" 1])))))))
+    (testing "multibyte text before the second statement"
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select 'é✓' s; select 2"))))))
+      (is (= [{:s "é✓"}] (sq/query db "select 'é✓' s;"))))
+    (testing "whitespace, comments and semicolons after the last statement are allowed"
+      (doseq [sql ["select 1 one; " "select 1 one;\n" "select 1 one; -- done\n"
+                   "select 1 one /* done */" "select 1 one;;"]]
+        (is (= [{:one 1}] (sq/query db sql)) sql)))))
