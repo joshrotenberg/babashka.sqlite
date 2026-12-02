@@ -130,6 +130,86 @@
                                 (sq/execute! db "insert into k values (8)")))
           (finally (sq/close! db)))))))
 
+(defn- tmp-db-path [label]
+  (str (System/getProperty "java.io.tmpdir")
+       "/babashka-sqlite-" label "-" (System/nanoTime) ".db"))
+
+(defn- error-of
+  "Calls f and returns the ex-data and message of the ex-info it throws, or
+  :no-error."
+  [f]
+  (try (f) :no-error
+       (catch clojure.lang.ExceptionInfo e
+         (assoc (ex-data e) :message (ex-message e)))))
+
+(defn- codes [err]
+  (select-keys err [:code :extended-code]))
+
+(deftest error-code-test
+  (testing "a syntax error carries SQLITE_ERROR"
+    (sq/with-conn [db nil]
+      (let [err (error-of #(sq/query db "select nope from nothing"))]
+        (is (= {:code 1 :extended-code 1} (codes err)))
+        (is (= "select nope from nothing" (:sql err))))))
+  (testing "a UNIQUE violation carries SQLITE_CONSTRAINT and SQLITE_CONSTRAINT_UNIQUE"
+    (sq/with-conn [db nil]
+      (sq/execute! db "create table u (v text unique)")
+      (sq/execute! db "insert into u values ('a')")
+      (is (= {:code 19 :extended-code 2067}
+             (codes (error-of #(sq/execute! db "insert into u values ('a')")))))))
+  (testing "binding past the last parameter carries SQLITE_RANGE"
+    (sq/with-conn [db nil]
+      (let [err (error-of #(sq/query db ["select ?" 1 2]))]
+        (is (= {:code 25 :extended-code 25} (codes err)))
+        (is (= 2 (:param err))))))
+  (testing "a write lock held by another connection gives SQLITE_BUSY"
+    (let [path (tmp-db-path "busy")]
+      (sq/with-conn [a path]
+        (sq/with-conn [b path]
+          (sq/execute! a "create table t (i integer)")
+          (sq/execute! b "pragma busy_timeout = 0")
+          (sq/execute! a "begin immediate")
+          (try
+            (is (= {:code 5 :extended-code 5}
+                   (codes (error-of #(sq/execute! b "begin immediate")))))
+            (finally (sq/execute! a "rollback")))))))
+  (testing "a write on a read-only connection gives SQLITE_READONLY"
+    (let [path (tmp-db-path "ro")]
+      (sq/execute! path "create table k (v integer)")
+      (let [db (sq/open path {:read-only true})]
+        (try
+          (is (= {:code 8 :extended-code 8}
+                 (codes (error-of #(sq/execute! db "insert into k values (1)")))))
+          (finally (sq/close! db))))))
+  (testing "opening a missing file read-only gives SQLITE_CANTOPEN"
+    (let [path (tmp-db-path "missing")
+          err (error-of #(sq/open path {:read-only true}))]
+      (is (= {:code 14 :extended-code 14} (codes err)))
+      (is (= path (:path err)))))
+  (testing "an exception in a SQL function gives SQLITE_ERROR"
+    (sq/with-conn [db nil]
+      (sq/create-function! db "boom" 0 #(throw (ex-info "kapow" {})))
+      (let [err (error-of #(sq/query db "select boom()"))]
+        (is (= {:code 1 :extended-code 1} (codes err)))
+        (is (re-find #"kapow" (:message err))))))
+  (testing "an interrupted query gives SQLITE_INTERRUPT"
+    (sq/with-conn [db nil]
+      (let [fut (future
+                  (error-of #(sq/query db "with recursive c(x) as
+                                           (select 1 union all select x+1 from c limit 100000000)
+                                           select count(*) n from c")))]
+        (Thread/sleep 100)
+        (sq/interrupt! db)
+        (is (= {:code 9 :extended-code 9} (codes (deref fut 10000 :timeout)))))))
+  (testing "a refused registration reports its own code, not an earlier error"
+    (sq/with-conn [db nil]
+      ;; leaves "no such column" in the connection's error state
+      (error-of #(sq/query db "select nope"))
+      ;; a function name over 255 bytes is refused by every sqlite build
+      (let [err (error-of #(sq/create-function! db (apply str (repeat 300 "x")) 1 identity))]
+        (is (= {:code 21 :extended-code 21} (codes err)))
+        (is (not (re-find #"no such column" (:message err))))))))
+
 (deftest path-test
   (testing "a string db opens and closes around the call"
     (let [path (str (System/getProperty "java.io.tmpdir")
