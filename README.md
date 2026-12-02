@@ -123,7 +123,9 @@ Concurrent writers coordinate through SQLite file locking and the five-second
 busy timeout.
 
 `interrupt!` is the one function for use from another thread. Never call
-`close!` while another thread uses the connection.
+`close!` while another thread uses the connection. `close!` throws, and
+leaves the connection open, when it finds a statement on the connection
+running, for example when a SQL function calls it.
 
 ## Transactions
 
@@ -139,6 +141,35 @@ Use one transaction for a batch of inserts:
     (doseq [i (range 1000)]
       (sq/execute! db ["insert into events values (?, ?)" (str "day-" i) "tick"]))))
 ```
+
+## Prepared statements
+
+`prepare` prepares SQL once for many runs. Pass the statement to `query` or
+`execute!` in place of the connection, with a vector of parameter values in
+place of the SQL:
+
+```clojure
+(sq/with-conn [db "app.db"]
+  (with-open [ins (sq/prepare db "insert into events values (?, ?)")]
+    (sq/with-transaction db
+      (doseq [i (range 1000)]
+        (sq/execute! ins [(str "day-" i) "tick"]))))
+  (with-open [by-day (sq/prepare db "select what from events where at = ?")]
+    (mapv #(sq/query by-day [%]) ["day-1" "day-2"])))
+```
+
+In this library's benchmark, single-row inserts and primary-key lookups took
+a quarter to a third less time per call with a prepared statement. For bulk
+inserts, a multi-row `values` list with one `execute!` per batch is as fast.
+
+Each run starts with fresh bindings, so a parameter that a run does not bind
+is NULL. A run that throws or is interrupted leaves the statement ready for
+the next run.
+
+A statement belongs to its connection. `with-open` or `.close` closes it,
+and `close!` closes the connection's open statements. Running a closed
+statement throws. A statement runs on one thread at a time: a second thread
+waits. A SQL function cannot run or close the statement that calls it.
 
 ## Clojure functions in SQL
 
