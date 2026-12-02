@@ -2,7 +2,7 @@
   "Use SQLite from babashka through babashka.ffi. Pass SQL as a string or
   as a [sql & params] vector:
 
-      (require '[babashka.sqlite3 :as sq])
+      (require '[babashka.sqlite :as sq])
       (sq/query \"app.db\" [\"select * from users where name = ?\" \"rich\"])
 
   A string file path opens and closes a connection for each call. nil uses an
@@ -24,7 +24,12 @@
   registration, the ex-info thrown holds :code (the primary SQLite result
   code, such as 5 for SQLITE_BUSY), :extended-code (such as 2067 for
   SQLITE_CONSTRAINT_UNIQUE), and the context of the call (:sql, :param,
-  :path, or :function)."
+  :path, or :function). For execute-batch!, :sql is the whole script.
+
+  Errors that this library raises itself carry no codes: a value it cannot
+  bind ({:value v}), SQL with more than one statement or a NUL character,
+  empty SQL given to prepare ({:sql sql}), and a closed connection or
+  statement."
   (:require [babashka.ffi :as ffi :refer [defcfn]]))
 
 (ffi/load-library {:mac "libsqlite3.dylib"
@@ -119,8 +124,8 @@
   Use the connection from one thread at a time. The connection has a five-second
   busy timeout. The :read-only option opens an existing database without write
   access. The :flags option sets raw SQLITE_OPEN_* flags instead. Returns a
-  connection for use with query, execute!, create-function!, create-aggregate!,
-  and close!."
+  connection for use with query, execute!, execute-batch!, prepare,
+  create-function!, create-aggregate!, interrupt!, and close!."
   ([path] (open path nil))
   ([path {:keys [read-only flags]}]
    @initialized
@@ -496,13 +501,19 @@
           (range argc))))
 
 (defn- register! [{:keys [db arenas] :as conn} arena name nargs deterministic xfunc xstep xfinal]
-  (let [rc (c-create-function db name nargs
-                              (cond-> SQLITE-UTF8 deterministic (bit-or SQLITE-DETERMINISTIC))
-                              ffi/null
-                              (or xfunc ffi/null)
-                              (or xstep ffi/null)
-                              (or xfinal ffi/null)
-                              ffi/null)]
+  (let [rc (try
+             (in-run conn
+                     (c-create-function db name nargs
+                                        (cond-> SQLITE-UTF8 deterministic (bit-or SQLITE-DETERMINISTIC))
+                                        ffi/null
+                                        (or xfunc ffi/null)
+                                        (or xstep ffi/null)
+                                        (or xfinal ffi/null)
+                                        ffi/null))
+             (catch Throwable e
+               ;; a closed connection: nothing took the callbacks
+               (.close ^java.lang.AutoCloseable arena)
+               (throw e)))]
     (when-not (zero? rc)
       ;; sqlite did not take the callbacks, so nothing can call them
       (.close ^java.lang.AutoCloseable arena)
@@ -636,7 +647,8 @@
   {:rows-changed n :last-insert-rowid id}. Rows the statement returns, as
   with RETURNING, are discarded; use query to read them.
 
-  :rows-changed is the number of rows that the statement changed.
+  :rows-changed is the number of rows that the most recent INSERT, UPDATE
+  or DELETE on the connection changed; other statements leave it as it was.
   :last-insert-rowid is the row ID from the most recent insert on the
   connection. db and q accept the same values as query, including a
   statement from prepare."
@@ -655,7 +667,8 @@
 
   sql is a string and takes no parameters. Rows that statements return are
   discarded. Execution stops at the first statement that fails, and the
-  exception carries the same data as execute!. execute-batch! does not undo
+  exception carries :code, :extended-code, and :sql, which holds the whole
+  script. execute-batch! does not undo
   the statements before it: in autocommit mode each one is already
   committed, and inside a transaction they follow that transaction, so a
   rollback, including one from an ON CONFLICT ROLLBACK clause, undoes them.
@@ -691,9 +704,11 @@
 
 (defcfn interrupt!
   "Interrupts the running query on db. Call this function from another thread.
-  The interrupted query throws an exception. Returns nil."
+  The interrupted query throws an exception. Returns nil. Throws when db is
+  closed."
   "sqlite3_interrupt" [:pointer] :void
   interrupt-native
-  [{:keys [db]}]
-  (interrupt-native db)
+  [{:keys [db] :as conn}]
+  ;; counted as a run, so close! cannot free the handle during the call
+  (in-run conn (interrupt-native db))
   nil)

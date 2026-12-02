@@ -34,7 +34,9 @@ Use `nil` for an in-memory database. Use a string file path for a database.
 Use `execute!` for statements that do not return rows. It returns
 `{:rows-changed n :last-insert-rowid id}`.
 
-`:rows-changed` is the number of rows that the statement changed.
+`:rows-changed` is the number of rows that the most recent `INSERT`,
+`UPDATE`, or `DELETE` on the connection changed. Other statements leave it
+as it was.
 `:last-insert-rowid` is the row ID from the most recent insert on the
 connection.
 
@@ -158,9 +160,9 @@ place of the SQL:
     (mapv #(sq/query by-day [%]) ["day-1" "day-2"])))
 ```
 
-In this library's benchmark, single-row inserts and primary-key lookups took
-a quarter to a third less time per call with a prepared statement. For bulk
-inserts, a multi-row `values` list with one `execute!` per batch is as fast.
+A prepared statement skips preparing the SQL on every run, which helps most
+with many small statements. For bulk inserts, a multi-row `values` list with
+one `execute!` per batch saves most of that cost too.
 
 Each run starts with fresh bindings, so a parameter that a run does not bind
 is NULL. A run that throws or is interrupted leaves the statement ready for
@@ -235,7 +237,12 @@ call:
   extended code.
 - `:sql` is the statement, `:param` the parameter that failed to bind,
   `:path` the database that failed to open, and `:function` the function
-  that failed to register.
+  that failed to register. For `execute-batch!`, `:sql` is the whole script.
+
+Errors that the library raises itself carry no result codes: a value it
+cannot bind (`{:value v}`); SQL with more than one statement or a NUL
+character, and empty SQL given to `prepare` (`{:sql sql}`); and a closed
+connection or statement.
 
 Match `:extended-code` to tell constraint failures apart. `:code` `19`
 covers every constraint, including `NOT NULL`, `CHECK`, and foreign keys.

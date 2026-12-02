@@ -546,7 +546,10 @@
       (is (nil? (sq/close! db)))
       (is (re-find #"closed" (str (:message (error-of #(sq/query db "select 1"))))))
       (is (re-find #"closed" (str (:message (error-of #(sq/prepare db "select 1"))))))
-      (is (re-find #"closed" (str (:message (error-of #(sq/execute-batch! db "select 1"))))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/execute-batch! db "select 1"))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/create-function! db "f" 1 inc))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/create-aggregate! db "agg" 1 {:init 0 :step + :finish identity}))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/interrupt! db))))))))
   (testing "a failed sqlite3_close throws with its code and keeps the functions alive"
     (let [db (sq/open nil)]
       (sq/create-function! db "plus1" 1 inc)
