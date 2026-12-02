@@ -164,3 +164,29 @@
         (is (= 1 (count @(:arenas db))))
         (is (= [{:v 2}] (sq/query db "select ok(1) v")))))
     (println "failed registration skipped: this sqlite refused none of the probes")))
+
+(deftest nul-text-test
+  (sq/with-conn [db nil]
+    (testing "a bound string with a NUL keeps every byte"
+      (is (= [{:s "ab\u0000cd" :n 5}]
+             (sq/query db ["select ? s, length(cast(? as blob)) n" "ab\u0000cd" "ab\u0000cd"]))))
+    (testing "text with a NUL created in SQL reads back whole"
+      (is (= [{:s "ab\u0000cd"}]
+             (sq/query db "select cast(x'6162006364' as text) s"))))
+    (testing "stored text with a NUL round trips through a table"
+      (sq/execute! db "create table t (s text)")
+      (sq/execute! db ["insert into t values (?)" "x\u0000y\u0000z"])
+      (is (= [{:s "x\u0000y\u0000z" :n 5}]
+             (sq/query db "select s, length(cast(s as blob)) n from t"))))
+    (testing "a function receives text with a NUL whole"
+      (sq/create-function! db "codes" 1 #(str/join "," (map int %)))
+      (is (= [{:c "97,98,0,99,100"}]
+             (sq/query db "select codes(cast(x'6162006364' as text)) c"))))
+    (testing "a function returns text with a NUL whole"
+      (sq/create-function! db "nul" 0 (constantly "x\u0000y"))
+      (is (= [{:s "x\u0000y" :n 3}]
+             (sq/query db "select nul() s, length(cast(nul() as blob)) n"))))
+    (testing "the empty string stays text, not NULL"
+      (sq/create-function! db "empty" 0 (constantly ""))
+      (is (= [{:s "" :t "text" :e "" :et "text"}]
+             (sq/query db ["select ? s, typeof(?) t, empty() e, typeof(empty()) et" "" ""]))))))
