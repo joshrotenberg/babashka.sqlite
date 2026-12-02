@@ -246,3 +246,89 @@
         (is (= 1 (count @(:arenas db))))
         (is (= [{:v 2}] (sq/query db "select ok(1) v")))))
     (println "failed registration skipped: this sqlite refused none of the probes")))
+
+(deftest multi-statement-test
+  (sq/with-conn [db nil]
+    (testing "execute! with two statements throws and runs neither"
+      (let [err (error-of #(sq/execute! db "create table a (i integer); create table b (i integer)"))]
+        (is (re-find #"execute-batch!" (str (:message err))))
+        (is (= "create table a (i integer); create table b (i integer)" (:sql err))))
+      (is (= [] (sq/query db "select name from sqlite_master"))))
+    (testing "query with two statements throws, with or without parameters"
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select 1 x; select 2 y"))))))
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db ["select ? x; select 2 y" 1])))))))
+    (testing "multibyte text before the second statement"
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select 'é✓' s; select 2"))))))
+      (is (= [{:s "é✓"}] (sq/query db "select 'é✓' s;"))))
+    (testing "multibyte text whose extra UTF-8 bytes outnumber the trailing statement"
+      ;; five 3-byte characters add 10 bytes; the tail " select 2" is 9 characters
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select '✓✓✓✓✓' s; select 2"))))))
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select '✓✓✓✓✓' s;select 2")))))))
+    (testing "whitespace, comments and semicolons after the last statement are allowed"
+      (doseq [sql ["select 1 one; " "select 1 one;\n" "select 1 one; -- done\n"
+                   "select 1 one /* done */" "select 1 one;;" "select 1 one; /* unterminated"
+                   "; select 1 one" "-- lead;\nselect 1 one"]]
+        (is (= [{:one 1}] (sq/query db sql)) sql)))
+    (testing "rejected SQL changes no connection setting, in either position"
+      ;; these pragmas take effect when sqlite prepares them, before any step
+      (doseq [[check sql] [["pragma cache_size" "select 1; pragma cache_size = 1234"]
+                           ["pragma cache_size" "pragma cache_size = 1234; select 1"]
+                           ["pragma foreign_keys" "select 1; pragma foreign_keys = 1"]
+                           ["pragma foreign_keys" "pragma foreign_keys = 1; select 1"]
+                           ["select 'a' like 'A' v" "select 1; pragma case_sensitive_like = 1"]
+                           ["select 'a' like 'A' v" "pragma case_sensitive_like = 1; select 1"]]]
+        ;; a fresh connection per case, so an earlier case cannot have set
+        ;; the value already
+        (sq/with-conn [c nil]
+          (let [before (sq/query c check)]
+            (is (re-find #"execute-batch!" (str (:message (error-of #(sq/execute! c sql))))) sql)
+            (is (= before (sq/query c check)) sql)))))
+    (testing "semicolons inside literals, identifiers, comments and trigger bodies"
+      (is (= [{:s "a;b"}] (sq/query db "select 'a;b' s")))
+      (is (= [{(keyword "x;y") 1}] (sq/query db "select 1 \"x;y\"")))
+      (is (= [{:one 1}] (sq/query db "select 1 /* ; */ one")))
+      (is (= [{:one 1}] (sq/query db "select 1 one -- ; select 2\n")))
+      (sq/execute! db "create table src (i integer)")
+      (sq/execute! db "create table log (i integer)")
+      (sq/execute! db "create trigger copy after insert on src begin insert into log values (new.i); insert into log values (new.i * 10); end;")
+      (sq/execute! db ["insert into src values (?)" 2])
+      (is (= [{:i 2} {:i 20}] (sq/query db "select i from log order by i"))))))
+
+(deftest nul-in-sql-test
+  (sq/with-conn [db nil]
+    (testing "SQL text with a NUL character throws before anything runs"
+      (doseq [[label f] [["execute!" #(sq/execute! db "create table a (x)\u0000; create table b (x)")]
+                         ["query" #(sq/query db "select 1 v;\u0000 select 2")]
+                         ["execute-batch!" #(sq/execute-batch! db "create table c (x);\u0000 create table d (x)")]]]
+        (let [err (error-of f)]
+          (is (re-find #"NUL" (str (:message err))) label)
+          (is (string? (:sql err)) label)))
+      (is (= [] (sq/query db "select name from sqlite_master"))))))
+
+(deftest execute-batch-test
+  (sq/with-conn [db nil]
+    (testing "a script of DDL and inserts runs every statement and returns nil"
+      (is (nil? (sq/execute-batch! db "create table a (i integer);
+                                       create table b (s text);
+                                       insert into a values (1), (2);
+                                       -- a comment between statements
+                                       insert into b values ('é✓');")))
+      (is (= [{:n 2}] (sq/query db "select count(*) n from a")))
+      (is (= [{:s "é✓"}] (sq/query db "select s from b"))))
+    (testing "rows from a select in the script are discarded"
+      (is (nil? (sq/execute-batch! db "select * from a; insert into a values (3)")))
+      (is (= [{:n 3}] (sq/query db "select count(*) n from a"))))
+    (testing "a failing statement throws with codes; statements before it stay applied"
+      (let [sql "insert into a values (4); insert into nope values (1); insert into a values (5)"
+            err (error-of #(sq/execute-batch! db sql))]
+        (is (= {:code 1 :extended-code 1} (codes err)))
+        (is (re-find #"no such table: nope" (:message err)))
+        (is (= sql (:sql err))))
+      (is (= [{:i 4}] (sq/query db "select i from a where i > 3"))))
+    (testing "an empty or comment-only script does nothing"
+      (is (nil? (sq/execute-batch! db "")))
+      (is (nil? (sq/execute-batch! db "  -- nothing here\n"))))
+    (testing "a path opens and closes a connection for the script"
+      (let [path (tmp-db-path "batch")]
+        (sq/execute-batch! path "create table k (v integer); insert into k values (7)")
+        (is (= [{:v 7}] (sq/query path "select v from k")))))))
