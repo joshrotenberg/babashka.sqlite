@@ -332,3 +332,153 @@
       (let [path (tmp-db-path "batch")]
         (sq/execute-batch! path "create table k (v integer); insert into k values (7)")
         (is (= [{:v 7}] (sq/query path "select v from k")))))))
+
+(defn- close-stmt [st] (.close ^java.lang.AutoCloseable st))
+
+(deftest prepare-test
+  (sq/with-conn [db nil]
+    (sq/execute! db "create table t (id integer primary key, s text unique)")
+    (testing "execute! runs a prepared insert many times with new parameters"
+      (with-open [ins (sq/prepare db "insert into t (id, s) values (?, ?)")]
+        (is (= {:rows-changed 1 :last-insert-rowid 1} (sq/execute! ins [1 "a"])))
+        (is (= {:rows-changed 1 :last-insert-rowid 2} (sq/execute! ins [2 "b"])))
+        (dotimes [i 50] (sq/execute! ins [(+ 10 i) (str "x" i)])))
+      (is (= [{:n 52}] (sq/query db "select count(*) n from t"))))
+    (testing "query runs a prepared select, with and without parameters"
+      (with-open [one (sq/prepare db "select s from t where id = ?")
+                  all (sq/prepare db "select count(*) n from t")]
+        (is (= [{:s "a"}] (sq/query one [1])))
+        (is (= [{:s "b"}] (sq/query one [2])))
+        (is (= [] (sq/query one [999])))
+        (is (= [{:n 52}] (sq/query all)))
+        (is (= [{:n 52}] (sq/query all [])))
+        (is (map? (sq/execute! all)))))
+    (testing "bindings do not carry over: a parameter left unbound is NULL"
+      (with-open [st (sq/prepare db "select ?1 a, ?2 b")]
+        (is (= [{:a 1 :b 2}] (sq/query st [1 2])))
+        (is (= [{:a 3 :b nil}] (sq/query st [3])))))
+    (testing "a failed step leaves the statement usable"
+      (with-open [ins (sq/prepare db "insert into t (id, s) values (?, ?)")]
+        (let [err (error-of #(sq/execute! ins [100 "a"]))]
+          (is (= {:code 19 :extended-code 2067} (codes err)))
+          (is (= "insert into t (id, s) values (?, ?)" (:sql err))))
+        (is (= 1 (:rows-changed (sq/execute! ins [101 "fresh"]))))))
+    (testing "a failed bind leaves the statement usable"
+      (with-open [st (sq/prepare db "select ? v")]
+        (let [err (error-of #(sq/query st [1 2]))]
+          (is (= {:code 25 :extended-code 25} (codes err)))
+          (is (= "select ? v" (:sql err))))
+        (is (= [{:v 7}] (sq/query st [7])))
+        (is (re-find #"cannot bind" (str (:message (error-of #(sq/query st [(Object.)]))))))
+        (is (= [{:v 8}] (sq/query st [8])))))
+    (testing "column names follow a schema change"
+      (sq/execute! db "create table w (a integer)")
+      (sq/execute! db "insert into w values (1)")
+      (with-open [st (sq/prepare db "select * from w")]
+        (is (= [{:a 1}] (sq/query st)))
+        (sq/execute! db "alter table w add column b integer")
+        (is (= [{:a 1 :b nil}] (sq/query st)))))
+    (testing "a closed statement throws, and closing twice does nothing"
+      (let [st (sq/prepare db "select 1 one")]
+        (is (= [{:one 1}] (sq/query st)))
+        (close-stmt st)
+        (close-stmt st)
+        (is (re-find #"closed" (str (:message (error-of #(sq/query st))))))
+        (is (re-find #"closed" (str (:message (error-of #(sq/execute! st []))))))))
+    (testing "prepare checks its SQL like query does"
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/prepare db "select 1; select 2"))))))
+      (is (re-find #"NUL" (str (:message (error-of #(sq/prepare db "select 1\u0000"))))))
+      (is (= {:code 1 :extended-code 1} (codes (error-of #(sq/prepare db "select nope from nothing"))))))
+    (testing "prepare needs a connection from open"
+      (is (re-find #"connection" (str (:message (error-of #(sq/prepare nil "select 1"))))))
+      (is (re-find #"connection" (str (:message (error-of #(sq/prepare (tmp-db-path "prepare") "select 1")))))))
+    (testing "query without SQL needs a statement"
+      (is (re-find #"statement" (str (:message (error-of #(sq/query db))))))))
+  (testing "the same name works inside with-transaction"
+    (sq/with-conn [db nil]
+      (sq/execute! db "create table k (v integer)")
+      (with-open [ins (sq/prepare db "insert into k values (?)")]
+        (sq/with-transaction db (dotimes [i 100] (sq/execute! ins [i]))))
+      (is (= [{:n 100}] (sq/query db "select count(*) n from k"))))))
+
+(deftest prepare-interrupt-test
+  (sq/with-conn [db nil]
+    (let [started (promise)
+          _ (sq/create-function! db "started" 1 #(do (deliver started true) %))
+          st (sq/prepare db "with recursive c(x) as
+                             (select started(1) union all select x+1 from c limit ?)
+                             select count(*) n from c")
+          fut (future
+                (try (sq/query st [100000000]) :finished
+                     (catch clojure.lang.ExceptionInfo e (ex-data e))))]
+      (try
+        (testing "interrupt! aborts a running prepared statement"
+          (when (is (true? (deref started 10000 :timeout)))
+            (sq/interrupt! db)
+            (is (= {:code 9 :extended-code 9}
+                   (select-keys (deref fut 10000 :timeout) [:code :extended-code])))))
+        (finally @fut))
+      (testing "the interrupted statement runs again"
+        (is (= [{:n 3}] (sq/query st [3]))))
+      (close-stmt st))))
+
+(deftest prepare-threads-test
+  (sq/with-conn [db nil]
+    (testing "two threads share one statement; every result matches its parameters"
+      (with-open [st (sq/prepare db "select ? a, ? b")]
+        (let [run (fn [k] (future (every? (fn [i] (= [{:a k :b i}] (sq/query st [k i])))
+                                          (range 2000))))
+              a (run 1)
+              b (run 2)]
+          (is (true? (deref a 60000 :timeout)))
+          (is (true? (deref b 60000 :timeout))))))))
+
+(deftest prepare-reentry-test
+  (sq/with-conn [db nil]
+    (let [mode (atom nil)
+          self (atom nil)
+          _ (sq/create-function! db "reenter" 1
+                                 (fn [x]
+                                   (case @mode
+                                     :query (sq/query @self [x])
+                                     :close (close-stmt @self)
+                                     nil)
+                                   x))
+          st (sq/prepare db "select reenter(?) v")]
+      (reset! self st)
+      (testing "a SQL function cannot run the statement it runs inside"
+        (reset! mode :query)
+        (is (re-find #"running" (str (:message (error-of #(sq/query st [1]))))))
+        (reset! mode nil)
+        (is (= [{:v 2}] (sq/query st [2]))))
+      (testing "a SQL function cannot close the statement it runs inside"
+        (reset! mode :close)
+        (is (re-find #"running" (str (:message (error-of #(sq/query st [3]))))))
+        (reset! mode nil)
+        (is (= [{:v 4}] (sq/query st [4]))))
+      (close-stmt st))))
+
+(deftest close-test
+  (testing "close! finalizes the connection's open statements"
+    (let [db (sq/open nil)
+          a (sq/prepare db "select 1 one")
+          b (sq/prepare db "select 2 two")]
+      (is (= [{:one 1}] (sq/query a)))
+      (is (nil? (sq/close! db)))
+      (is (re-find #"closed" (str (:message (error-of #(sq/query a))))))
+      (is (re-find #"closed" (str (:message (error-of #(sq/query b))))))
+      (close-stmt a)))
+  (testing "a statement closed before close! is not finalized again"
+    (let [db (sq/open nil)
+          a (sq/prepare db "select 1 one")]
+      (close-stmt a)
+      (is (nil? (sq/close! db)))))
+  (testing "close! inside a SQL function throws, and the connection stays usable"
+    ;; before, close! returned normally here and the next call crashed the process
+    (let [db (sq/open nil)]
+      (try
+        (sq/create-function! db "closeit" 1 (fn [x] (sq/close! db) x))
+        (sq/create-function! db "plus1" 1 inc)
+        (is (re-find #"running" (str (:message (error-of #(sq/query db "select closeit(1) v"))))))
+        (is (= [{:v 2}] (sq/query db "select plus1(1) v")))
+        (finally (sq/close! db))))))
