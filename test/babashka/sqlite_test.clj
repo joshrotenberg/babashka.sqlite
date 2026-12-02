@@ -117,10 +117,14 @@
                                      select count(*) n from c")
                        :finished
                        (catch clojure.lang.ExceptionInfo e (ex-data e))))]
-        (is (true? (deref started 10000 :timeout)))
-        (sq/interrupt! db)
-        (is (= {:code 9 :extended-code 9}
-               (select-keys (deref fut 10000 :timeout) [:code :extended-code])))))))
+        (try
+          (is (true? (deref started 10000 :timeout)))
+          (sq/interrupt! db)
+          (is (= {:code 9 :extended-code 9}
+                 (select-keys (deref fut 10000 :timeout) [:code :extended-code])))
+          ;; the limit bounds the query: wait for it so with-conn never
+          ;; closes the connection under a running statement
+          (finally @fut))))))
 
 (deftest open-v2-test
   (testing "read-only refuses writes but reads"
