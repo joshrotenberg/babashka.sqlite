@@ -181,7 +181,13 @@
     (testing "a function receives text with a NUL whole"
       (sq/create-function! db "codes" 1 #(str/join "," (map int %)))
       (is (= [{:c "97,98,0,99,100"}]
-             (sq/query db "select codes(cast(x'6162006364' as text)) c"))))
+             (sq/query db "select codes(cast(x'6162006364' as text)) c")))
+      (testing "multibyte text around the NUL decodes as UTF-8"
+        (is (= [{:c "233,0,10003"}]
+               (sq/query db "select codes(cast(x'c3a900e29c93' as text)) c"))))
+      (testing "empty text arrives as the empty string and NULL as nil"
+        (sq/create-function! db "kind" 1 #(cond (nil? %) "nil" (= "" %) "empty" :else "other"))
+        (is (= [{:e "empty" :n "nil"}] (sq/query db "select kind('') e, kind(null) n")))))
     (testing "a function returns text with a NUL whole"
       (sq/create-function! db "nul" 0 (constantly "x\u0000y"))
       (is (= [{:s "x\u0000y" :n 3}]
