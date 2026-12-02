@@ -198,6 +198,7 @@ covers every constraint, including `NOT NULL`, `CHECK`, and foreign keys.
 
 ```clojure
 (sq/execute! db "create table accounts (email text unique)")
+(sq/execute! db ["insert into accounts values (?)" "rich@example.com"])
 
 (try
   (sq/execute! db ["insert into accounts values (?)" "rich@example.com"])

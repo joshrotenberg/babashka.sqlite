@@ -118,10 +118,10 @@
                        :finished
                        (catch clojure.lang.ExceptionInfo e (ex-data e))))]
         (try
-          (is (true? (deref started 10000 :timeout)))
-          (sq/interrupt! db)
-          (is (= {:code 9 :extended-code 9}
-                 (select-keys (deref fut 10000 :timeout) [:code :extended-code])))
+          (when (is (true? (deref started 10000 :timeout)))
+            (sq/interrupt! db)
+            (is (= {:code 9 :extended-code 9}
+                   (select-keys (deref fut 10000 :timeout) [:code :extended-code]))))
           ;; the limit bounds the query: wait for it so with-conn never
           ;; closes the connection under a running statement
           (finally @fut))))))
