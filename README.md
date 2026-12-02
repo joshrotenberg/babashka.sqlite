@@ -41,6 +41,17 @@ connection.
 If the statement has no parameters, pass SQL as a string. If it has parameters,
 use the `[sql & params]` vector form.
 
+`query` and `execute!` run one statement. They throw before running anything
+if the SQL contains a second statement. Use `execute-batch!` to run a script
+of several statements. It takes no parameters, discards any rows, and returns
+`nil`. If a statement fails, the statements before it stay applied.
+
+```clojure
+(sq/execute-batch! "app.db"
+  "create table if not exists users (name text, age integer);
+   create index if not exists users_age on users (age);")
+```
+
 Each result value has the Clojure type for its SQLite storage class:
 
 | SQLite storage class | Clojure value |

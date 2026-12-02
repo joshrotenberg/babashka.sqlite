@@ -264,3 +264,31 @@
       (doseq [sql ["select 1 one; " "select 1 one;\n" "select 1 one; -- done\n"
                    "select 1 one /* done */" "select 1 one;;"]]
         (is (= [{:one 1}] (sq/query db sql)) sql)))))
+
+(deftest execute-batch-test
+  (sq/with-conn [db nil]
+    (testing "a script of DDL and inserts runs every statement and returns nil"
+      (is (nil? (sq/execute-batch! db "create table a (i integer);
+                                       create table b (s text);
+                                       insert into a values (1), (2);
+                                       -- a comment between statements
+                                       insert into b values ('é✓');")))
+      (is (= [{:n 2}] (sq/query db "select count(*) n from a")))
+      (is (= [{:s "é✓"}] (sq/query db "select s from b"))))
+    (testing "rows from a select in the script are discarded"
+      (is (nil? (sq/execute-batch! db "select * from a; insert into a values (3)")))
+      (is (= [{:n 3}] (sq/query db "select count(*) n from a"))))
+    (testing "a failing statement throws with codes; statements before it stay applied"
+      (let [sql "insert into a values (4); insert into nope values (1); insert into a values (5)"
+            err (error-of #(sq/execute-batch! db sql))]
+        (is (= {:code 1 :extended-code 1} (codes err)))
+        (is (re-find #"no such table: nope" (:message err)))
+        (is (= sql (:sql err))))
+      (is (= [{:i 4}] (sq/query db "select i from a where i > 3"))))
+    (testing "an empty or comment-only script does nothing"
+      (is (nil? (sq/execute-batch! db "")))
+      (is (nil? (sq/execute-batch! db "  -- nothing here\n"))))
+    (testing "a path opens and closes a connection for the script"
+      (let [path (tmp-db-path "batch")]
+        (sq/execute-batch! path "create table k (v integer); insert into k values (7)")
+        (is (= [{:v 7}] (sq/query path "select v from k")))))))

@@ -12,6 +12,9 @@
         (sq/execute! db \"create table t (i integer, s text)\")
         (sq/query db \"select * from t\"))
 
+  query and execute! run one statement. execute-batch! runs a script of
+  several.
+
   query returns a vector of row maps with keyword column names. Result values
   use longs, doubles, strings, byte arrays, and nil for the corresponding
   SQLite storage classes.
@@ -34,7 +37,8 @@
 (defcfn ^:private c-extended-errcode "sqlite3_extended_errcode" [:pointer] :int)
 (defcfn ^:private c-errstr "sqlite3_errstr" [:int] :string)
 (defcfn ^:private c-busy-timeout "sqlite3_busy_timeout" [:pointer :int] :int)
-(defcfn ^:private c-prepare "sqlite3_prepare_v2" [:pointer :string :int :pointer :pointer] :int)
+(defcfn ^:private c-prepare "sqlite3_prepare_v2" [:pointer :pointer :int :pointer :pointer] :int)
+(defcfn ^:private c-exec "sqlite3_exec" [:pointer :string :pointer :pointer :pointer] :int)
 (defcfn ^:private c-finalize "sqlite3_finalize" [:pointer] :int)
 (defcfn ^:private c-step "sqlite3_step" [:pointer] :int)
 (defcfn ^:private c-changes "sqlite3_changes" [:pointer] :int)
@@ -202,15 +206,44 @@
 (def ^:private SQLITE-ROW 100)
 (def ^:private SQLITE-DONE 101)
 
+(defn- prepare!
+  "Prepares the first statement of sql into pstmt. Throws when SQL text
+  other than whitespace, comments and semicolons follows it, before any
+  statement runs.
+
+  The SQL is copied into arena memory with an explicit byte length, because
+  sqlite returns the tail as a pointer into that buffer. The rest is
+  prepared once more to let sqlite's tokenizer decide whether it holds a
+  statement."
+  [arena db sql pstmt]
+  (let [b (.getBytes ^String sql java.nio.charset.StandardCharsets/UTF_8)
+        n (alength b)
+        p (ffi/alloc arena (max n 1))
+        ptail (ffi/alloc arena :pointer)
+        _ (ffi/write-array p :byte b)
+        rc (c-prepare db p n pstmt ptail)]
+    (when-not (zero? rc)
+      (throw (sqlite-error db rc {:sql sql})))
+    (let [used (- (ffi/address (ffi/read ptail :pointer)) (ffi/address p))
+          left (- n used)]
+      (when (pos? left)
+        (let [pstmt2 (ffi/alloc arena :pointer)
+              rc (c-prepare db (ffi/slice p used left) left pstmt2 ffi/null)
+              more? (or (not (zero? rc)) (not (ffi/null? (ffi/read pstmt2 :pointer))))]
+          ;; finalizing a NULL statement is a no-op
+          (c-finalize (ffi/read pstmt2 :pointer))
+          (when more?
+            (throw (ex-info (str "sqlite3: SQL has more than one statement. "
+                                 "query and execute! run one; use execute-batch! for several")
+                            {:sql sql}))))))))
+
 (defn- run* [conn q collect-rows?]
   (with-open [arena (ffi/confined-arena)]
     (let [[sql & params] (if (string? q) [q] q)
           db (:db conn)
           pstmt (ffi/alloc arena :pointer)]
       (try
-        (let [rc (c-prepare db sql -1 pstmt ffi/null)]
-          (when-not (zero? rc)
-            (throw (sqlite-error db rc {:sql sql}))))
+        (prepare! arena db sql pstmt)
         (let [stmt (ffi/read pstmt :pointer)]
           (bind-params! db stmt sql params)
           (if collect-rows?
@@ -385,7 +418,8 @@
 
   db can be a connection from open, a database file path, or nil. q can be a
   SQL string or a vector. The vector starts with SQL. Each ? in SQL uses the
-  next value in the vector. A file path or nil opens and closes a connection
+  next value in the vector. The SQL holds one statement: a second one
+  throws. Use execute-batch! for a script. A file path or nil opens and closes a connection
   for this call."
   [db q]
   (call-with-conn db (fn [db] (run* db q true))))
@@ -398,6 +432,22 @@
   connection. db and q accept the same values as query."
   [db q]
   (call-with-conn db (fn [db] (run* db q false))))
+
+(defn execute-batch!
+  "Runs every statement in sql, in order, and returns nil. Use it for a
+  script, such as a schema with several create statements.
+
+  sql is a string and takes no parameters. Rows that statements return are
+  discarded. When a statement fails, the statements before it stay applied
+  and the exception carries the same data as execute!. db accepts the same
+  values as query."
+  [db sql]
+  (call-with-conn db
+                  (fn [{:keys [db]}]
+                    (let [rc (c-exec db sql ffi/null ffi/null ffi/null)]
+                      (when-not (zero? rc)
+                        (throw (sqlite-error db rc {:sql sql})))
+                      nil))))
 
 (defmacro with-transaction
   "Evaluates body in an immediate transaction on db. Commits when body returns
