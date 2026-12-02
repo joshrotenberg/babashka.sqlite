@@ -197,9 +197,11 @@
           (reset! statements #{}))
         (let [rc (c-close db)]
           (when-not (zero? rc)
-            ;; the connection stays open, so its callbacks must stay alive
-            (when state (swap! state - closed-state))
-            (throw (sqlite-error db rc {}))))
+            ;; read the error while close! still owns the connection, then
+            ;; give it back; it stays open, so its callbacks must stay alive
+            (let [e (sqlite-error db rc {})]
+              (when state (swap! state - closed-state))
+              (throw e))))
         (when arenas
           ;; releases every callback that create-function! and
           ;; create-aggregate! allocated
@@ -411,18 +413,19 @@
   [conn sql]
   (when-not (map? conn)
     (throw (ex-info "sqlite3: prepare needs a connection from open" {:sql sql})))
+  ;; one run from preparing to registering the handle, so close! cannot
+  ;; finalize the other statements in between and miss this one
+  (in-run conn
   (let [db (:db conn)
-        stmt (in-run conn
-                       (with-open [arena (ffi/confined-arena)]
-                         (let [pstmt (ffi/alloc arena :pointer)]
-                           (try
-                             (prepare! arena db sql pstmt)
-                             (ffi/read pstmt :pointer)
-                             (catch Throwable e
-                               ;; prepare! can throw after sqlite prepared
-                               ;; the statement
-                               (c-finalize (ffi/read pstmt :pointer))
-                               (throw e))))))
+        stmt (with-open [arena (ffi/confined-arena)]
+               (let [pstmt (ffi/alloc arena :pointer)]
+                 (try
+                   (prepare! arena db sql pstmt)
+                   (ffi/read pstmt :pointer)
+                   (catch Throwable e
+                     ;; prepare! can throw after sqlite prepared the statement
+                     (c-finalize (ffi/read pstmt :pointer))
+                     (throw e)))))
         ;; empty or comment-only SQL prepares to a NULL statement
         _ (when (ffi/null? stmt)
             (throw (ex-info "sqlite3: SQL holds no statement" {:sql sql})))
@@ -467,7 +470,7 @@
                (when statements (swap! statements disj this))
                nil))]
     (when statements (swap! statements conj st))
-    st))
+    st)))
 
 (def ^:private SQLITE-UTF8 1)
 (def ^:private SQLITE-DETERMINISTIC 0x800)
@@ -501,25 +504,26 @@
           (range argc))))
 
 (defn- register! [{:keys [db arenas] :as conn} arena name nargs deterministic xfunc xstep xfinal]
-  (let [rc (try
-             (in-run conn
-                     (c-create-function db name nargs
+  (try
+    ;; one run through reading the error and keeping the arena, so close!
+    ;; cannot free the connection or drain the arenas in between
+    (in-run conn
+            (let [rc (c-create-function db name nargs
                                         (cond-> SQLITE-UTF8 deterministic (bit-or SQLITE-DETERMINISTIC))
                                         ffi/null
                                         (or xfunc ffi/null)
                                         (or xstep ffi/null)
                                         (or xfinal ffi/null)
-                                        ffi/null))
-             (catch Throwable e
-               ;; a closed connection: nothing took the callbacks
-               (.close ^java.lang.AutoCloseable arena)
-               (throw e)))]
-    (when-not (zero? rc)
-      ;; sqlite did not take the callbacks, so nothing can call them
+                                        ffi/null)]
+              (when-not (zero? rc)
+                (throw (sqlite-error db rc {:function name})))
+              (swap! arenas conj arena)
+              conn))
+    (catch Throwable e
+      ;; a closed connection or a refused registration: sqlite did not take
+      ;; the callbacks, so nothing can call them
       (.close ^java.lang.AutoCloseable arena)
-      (throw (sqlite-error db rc {:function name})))
-    (swap! arenas conj arena)
-    conn))
+      (throw e))))
 
 (defn create-function!
   "Registers f on conn as a SQL function. SQL calls the function by name.
@@ -672,8 +676,8 @@
   the statements before it: in autocommit mode each one is already
   committed, and inside a transaction they follow that transaction, so a
   rollback, including one from an ON CONFLICT ROLLBACK clause, undoes them.
-  SQL with a NUL character throws before anything runs. db accepts the
-  same values as query."
+  SQL with a NUL character throws before anything runs. db is a connection
+  from open, a database file path, or nil."
   [db sql]
   (check-nul! sql)
   (call-with-conn db

@@ -419,7 +419,8 @@
     (let [started (promise)
           _ (sq/create-function! db "started" 1 #(do (deliver started true) %))
           st (sq/prepare db "with recursive c(x) as
-                             (select started(1) union all select x+1 from c limit ?)
+                             (select started(1) union all select x+1 from c
+                              limit coalesce(?, 3))
                              select count(*) n from c")
           fut (future
                 (try (sq/query st [100000000]) :finished
@@ -431,8 +432,9 @@
             (is (= {:code 9 :extended-code 9}
                    (select-keys (deref fut 10000 :timeout) [:code :extended-code])))))
         (finally @fut))
-      (testing "the interrupted statement runs again"
-        (is (= [{:n 3}] (sq/query st [3]))))
+      (testing "the interrupted statement runs again, with its bindings cleared"
+        ;; left bound, the limit would still be 100000000
+        (is (= [{:n 3}] (sq/query st))))
       (close-stmt st))))
 
 (deftest prepare-threads-test
