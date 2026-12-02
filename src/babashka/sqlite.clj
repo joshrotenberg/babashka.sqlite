@@ -39,6 +39,7 @@
 (defcfn ^:private c-busy-timeout "sqlite3_busy_timeout" [:pointer :int] :int)
 (defcfn ^:private c-prepare "sqlite3_prepare_v2" [:pointer :pointer :int :pointer :pointer] :int)
 (defcfn ^:private c-exec "sqlite3_exec" [:pointer :string :pointer :pointer :pointer] :int)
+(defcfn ^:private c-complete "sqlite3_complete" [:string] :int)
 (defcfn ^:private c-finalize "sqlite3_finalize" [:pointer] :int)
 (defcfn ^:private c-step "sqlite3_step" [:pointer] :int)
 (defcfn ^:private c-changes "sqlite3_changes" [:pointer] :int)
@@ -206,16 +207,68 @@
 (def ^:private SQLITE-ROW 100)
 (def ^:private SQLITE-DONE 101)
 
+(defn- blank-sql?
+  "True when s holds only whitespace, comments and semicolons, as sqlite's
+  tokenizer reads them. An unterminated /* comment runs to the end."
+  [^String s]
+  (let [n (.length s)]
+    (loop [i 0]
+      (if (>= i n)
+        true
+        (let [c (.charAt s i)
+              next-is (fn [ch] (and (< (inc i) n) (= ch (.charAt s (inc i)))))]
+          (cond
+            ;; sqlite's whitespace: space and \t \n \v \f \r
+            (or (= c \space) (<= 9 (int c) 13) (= c \;)) (recur (inc i))
+            (and (= c \-) (next-is \-))
+            (let [j (.indexOf s "\n" (+ i 2))] (if (neg? j) true (recur (inc j))))
+            (and (= c \/) (next-is \*))
+            (let [j (.indexOf s "*/" (+ i 2))] (if (neg? j) true (recur (+ j 2))))
+            :else false))))))
+
+(defn- check-nul!
+  "Throws when sql holds a NUL character. sqlite stops reading SQL at a
+  NUL, so whatever follows it would be dropped without an error."
+  [^String sql]
+  (when-not (neg? (.indexOf sql "\u0000"))
+    (throw (ex-info "sqlite3: SQL contains a NUL character" {:sql sql}))))
+
+(defn- more-than-one-statement [sql]
+  (ex-info (str "sqlite3: SQL has more than one statement. "
+                "query and execute! run one; use execute-batch! for several")
+           {:sql sql}))
+
+(defn- check-sql!
+  "Throws when sql holds a NUL character or more than one statement.
+
+  Runs before sqlite sees the SQL, because sqlite applies some pragmas
+  (flags such as foreign_keys, cache_size, case_sensitive_like) while
+  preparing them, so preparing a statement in order to reject it can
+  already change the connection. sqlite3_complete finds where the first
+  statement ends: it reads string literals, quoted identifiers, comments
+  and trigger bodies the way the parser does."
+  [^String sql]
+  (check-nul! sql)
+  (loop [from 0]
+    (let [i (.indexOf sql ";" (int from))]
+      (when-not (neg? i)
+        (let [head (subs sql 0 (inc i))]
+          ;; a head of only semicolons and comments is not a statement
+          (if (and (pos? (c-complete head)) (not (blank-sql? head)))
+            (when-not (blank-sql? (subs sql (inc i)))
+              (throw (more-than-one-statement sql)))
+            (recur (inc i))))))))
+
 (defn- prepare!
-  "Prepares the first statement of sql into pstmt. Throws when SQL text
-  other than whitespace, comments and semicolons follows it, before any
-  statement runs.
+  "Prepares sql, which must hold one statement, into pstmt. Throws before
+  sqlite sees the SQL when it holds a NUL or more than one statement.
 
   The SQL is copied into arena memory with an explicit byte length, because
-  sqlite returns the tail as a pointer into that buffer. The rest is
-  prepared once more to let sqlite's tokenizer decide whether it holds a
-  statement."
+  sqlite returns the tail as a pointer into that buffer. The tail is checked
+  once more after preparing, in case sqlite3_complete and the parser ever
+  disagree."
   [arena db sql pstmt]
+  (check-sql! sql)
   (let [b (.getBytes ^String sql java.nio.charset.StandardCharsets/UTF_8)
         n (alength b)
         p (ffi/alloc arena (max n 1))
@@ -226,16 +279,11 @@
       (throw (sqlite-error db rc {:sql sql})))
     (let [used (- (ffi/address (ffi/read ptail :pointer)) (ffi/address p))
           left (- n used)]
-      (when (pos? left)
-        (let [pstmt2 (ffi/alloc arena :pointer)
-              rc (c-prepare db (ffi/slice p used left) left pstmt2 ffi/null)
-              more? (or (not (zero? rc)) (not (ffi/null? (ffi/read pstmt2 :pointer))))]
-          ;; finalizing a NULL statement is a no-op
-          (c-finalize (ffi/read pstmt2 :pointer))
-          (when more?
-            (throw (ex-info (str "sqlite3: SQL has more than one statement. "
-                                 "query and execute! run one; use execute-batch! for several")
-                            {:sql sql}))))))))
+      ;; the caller finalizes the prepared statement
+      (when (and (pos? left)
+                 (not (blank-sql? (String. b (int used) (int left)
+                                           java.nio.charset.StandardCharsets/UTF_8))))
+        (throw (more-than-one-statement sql))))))
 
 (defn- run* [conn q collect-rows?]
   (with-open [arena (ffi/confined-arena)]
@@ -438,10 +486,15 @@
   script, such as a schema with several create statements.
 
   sql is a string and takes no parameters. Rows that statements return are
-  discarded. When a statement fails, the statements before it stay applied
-  and the exception carries the same data as execute!. db accepts the same
-  values as query."
+  discarded. Execution stops at the first statement that fails, and the
+  exception carries the same data as execute!. execute-batch! does not undo
+  the statements before it: in autocommit mode each one is already
+  committed, and inside a transaction they follow that transaction, so a
+  rollback, including one from an ON CONFLICT ROLLBACK clause, undoes them.
+  SQL with a NUL character throws before anything runs. db accepts the
+  same values as query."
   [db sql]
+  (check-nul! sql)
   (call-with-conn db
                   (fn [{:keys [db]}]
                     (let [rc (c-exec db sql ffi/null ffi/null ffi/null)]

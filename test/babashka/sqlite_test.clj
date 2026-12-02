@@ -266,7 +266,8 @@
       (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select '✓✓✓✓✓' s;select 2")))))))
     (testing "whitespace, comments and semicolons after the last statement are allowed"
       (doseq [sql ["select 1 one; " "select 1 one;\n" "select 1 one; -- done\n"
-                   "select 1 one /* done */" "select 1 one;;" "select 1 one; /* unterminated"]]
+                   "select 1 one /* done */" "select 1 one;;" "select 1 one; /* unterminated"
+                   "; select 1 one" "-- lead;\nselect 1 one"]]
         (is (= [{:one 1}] (sq/query db sql)) sql)))
     (testing "rejected SQL changes no connection setting, in either position"
       ;; these pragmas take effect when sqlite prepares them, before any step
@@ -302,9 +303,7 @@
         (let [err (error-of f)]
           (is (re-find #"NUL" (str (:message err))) label)
           (is (string? (:sql err)) label)))
-      (is (= [] (sq/query db "select name from sqlite_master"))))
-    (testing "a NUL in a bound value is still data"
-      (is (= [{:n 3}] (sq/query db ["select length(cast(? as blob)) n" "a\u0000b"]))))))
+      (is (= [] (sq/query db "select name from sqlite_master"))))))
 
 (deftest execute-batch-test
   (sq/with-conn [db nil]

@@ -44,7 +44,9 @@ use the `[sql & params]` vector form.
 `query` and `execute!` run one statement. They throw before running anything
 if the SQL contains a second statement. Use `execute-batch!` to run a script
 of several statements. It takes no parameters, discards any rows, and returns
-`nil`. If a statement fails, the statements before it stay applied.
+`nil`. Execution stops at the first statement that fails. `execute-batch!`
+does not undo the statements before it: in autocommit mode each one is
+already committed, and inside a transaction a rollback undoes them.
 
 ```clojure
 (sq/execute-batch! "app.db"
