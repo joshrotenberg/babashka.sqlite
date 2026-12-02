@@ -176,10 +176,36 @@ result for the same arguments.
 For zero rows, `:finish` receives the `:init` value. The aggregate keeps
 separate state for each group.
 
+## Errors
+
+A failed SQLite call throws an `ex-info`. Its message starts with
+`sqlite3:` and contains the SQLite error message. Its `ex-data` contains the
+SQLite [result codes](https://sqlite.org/rescode.html) and the context of the
+call:
+
+- `:code` is the primary result code, for example `5` (`SQLITE_BUSY`) or
+  `19` (`SQLITE_CONSTRAINT`).
+- `:extended-code` is the extended result code, for example `2067`
+  (`SQLITE_CONSTRAINT_UNIQUE`). It equals `:code` when SQLite reports no
+  extended code.
+- `:sql` is the statement, `:param` the parameter that failed to bind,
+  `:path` the database that failed to open, and `:function` the function
+  that failed to register.
+
+```clojure
+(try
+  (sq/execute! db "insert into users values ('rich', 17)")
+  (catch clojure.lang.ExceptionInfo e
+    (case (:code (ex-data e))
+      19 :duplicate
+      5 :busy
+      (throw e))))
+```
+
 ## Interrupting a query
 
 Call `(sq/interrupt! db)` from another thread to interrupt a query. The
-interrupted query throws an exception.
+interrupted query throws an exception with `:code` `9` (`SQLITE_INTERRUPT`).
 
 ## FAQ
 
