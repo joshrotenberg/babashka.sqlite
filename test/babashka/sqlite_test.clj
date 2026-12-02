@@ -260,10 +260,51 @@
     (testing "multibyte text before the second statement"
       (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select 'é✓' s; select 2"))))))
       (is (= [{:s "é✓"}] (sq/query db "select 'é✓' s;"))))
+    (testing "multibyte text whose extra UTF-8 bytes outnumber the trailing statement"
+      ;; five 3-byte characters add 10 bytes; the tail " select 2" is 9 characters
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select '✓✓✓✓✓' s; select 2"))))))
+      (is (re-find #"execute-batch!" (str (:message (error-of #(sq/query db "select '✓✓✓✓✓' s;select 2")))))))
     (testing "whitespace, comments and semicolons after the last statement are allowed"
       (doseq [sql ["select 1 one; " "select 1 one;\n" "select 1 one; -- done\n"
-                   "select 1 one /* done */" "select 1 one;;"]]
-        (is (= [{:one 1}] (sq/query db sql)) sql)))))
+                   "select 1 one /* done */" "select 1 one;;" "select 1 one; /* unterminated"]]
+        (is (= [{:one 1}] (sq/query db sql)) sql)))
+    (testing "rejected SQL changes no connection setting, in either position"
+      ;; these pragmas take effect when sqlite prepares them, before any step
+      (doseq [[check sql] [["pragma cache_size" "select 1; pragma cache_size = 1234"]
+                           ["pragma cache_size" "pragma cache_size = 1234; select 1"]
+                           ["pragma foreign_keys" "select 1; pragma foreign_keys = 1"]
+                           ["pragma foreign_keys" "pragma foreign_keys = 1; select 1"]
+                           ["select 'a' like 'A' v" "select 1; pragma case_sensitive_like = 1"]
+                           ["select 'a' like 'A' v" "pragma case_sensitive_like = 1; select 1"]]]
+        ;; a fresh connection per case, so an earlier case cannot have set
+        ;; the value already
+        (sq/with-conn [c nil]
+          (let [before (sq/query c check)]
+            (is (re-find #"execute-batch!" (str (:message (error-of #(sq/execute! c sql))))) sql)
+            (is (= before (sq/query c check)) sql)))))
+    (testing "semicolons inside literals, identifiers, comments and trigger bodies"
+      (is (= [{:s "a;b"}] (sq/query db "select 'a;b' s")))
+      (is (= [{(keyword "x;y") 1}] (sq/query db "select 1 \"x;y\"")))
+      (is (= [{:one 1}] (sq/query db "select 1 /* ; */ one")))
+      (is (= [{:one 1}] (sq/query db "select 1 one -- ; select 2\n")))
+      (sq/execute! db "create table src (i integer)")
+      (sq/execute! db "create table log (i integer)")
+      (sq/execute! db "create trigger copy after insert on src begin insert into log values (new.i); insert into log values (new.i * 10); end;")
+      (sq/execute! db ["insert into src values (?)" 2])
+      (is (= [{:i 2} {:i 20}] (sq/query db "select i from log order by i"))))))
+
+(deftest nul-in-sql-test
+  (sq/with-conn [db nil]
+    (testing "SQL text with a NUL character throws before anything runs"
+      (doseq [[label f] [["execute!" #(sq/execute! db "create table a (x)\u0000; create table b (x)")]
+                         ["query" #(sq/query db "select 1 v;\u0000 select 2")]
+                         ["execute-batch!" #(sq/execute-batch! db "create table c (x);\u0000 create table d (x)")]]]
+        (let [err (error-of f)]
+          (is (re-find #"NUL" (str (:message err))) label)
+          (is (string? (:sql err)) label)))
+      (is (= [] (sq/query db "select name from sqlite_master"))))
+    (testing "a NUL in a bound value is still data"
+      (is (= [{:n 3}] (sq/query db ["select length(cast(? as blob)) n" "a\u0000b"]))))))
 
 (deftest execute-batch-test
   (sq/with-conn [db nil]
